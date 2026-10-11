@@ -374,6 +374,10 @@
             <select id="cam-sel" onchange="switchCamera()" class="bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 focus:outline-none"></select>
             <span id="frame-info" class="ml-auto tabular-nums text-gray-300 font-medium"></span>
           </div>
+          <!-- Criterio di raggruppamento degli eventi: face_id (indice nel fotogramma) oppure
+               tracce ricostruite per sovrapposizione. Visibile sempre, così la provenienza
+               dell'etichetta non è mai implicita. -->
+          <div id="track-badge" class="hidden"></div>
           <!-- Verità a terra dichiarata: il nome sessione LA contiene (soggetti+preset+profilo+prova) -->
           <div id="gt-panel" class="bg-gray-950 rounded-xl p-3 text-xs space-y-1 border border-gray-800">
             <div class="font-mono text-emerald-300 break-all" id="gt-session-name">—</div>

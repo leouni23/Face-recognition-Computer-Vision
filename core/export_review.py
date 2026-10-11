@@ -22,6 +22,19 @@ from core.review import excluded_sessions, load_state, review_root
 _PROFILES = ("standard", "optimized-tx2")
 
 
+def _collisions(included: List[dict], folder: str, root: Path) -> dict:
+    """Per-session collision reports + the campaign roll-up, with track ids when available."""
+    from core.collisions import collisions_csv, session_collisions, summarize
+    from core.review_tracks import track_map
+    reports = []
+    for s in sorted(included, key=lambda s: s["session_id"]):
+        tmap = track_map(folder, s["session_id"], root=root)
+        rep = session_collisions(Path(s["dir"]), track_map=tmap or None)
+        if rep["n_frames_accepted_collision"] or rep["n_frames_latent_collision"]:
+            reports.append(rep)
+    return {"reports": reports, "summary": summarize(reports), "csv": collisions_csv(reports)}
+
+
 def _git_commit() -> Optional[str]:
     try:
         out = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
@@ -147,6 +160,50 @@ def _report_md(ctx: dict) -> str:
             _pct(m.get("fpir")), _pct(m.get("fnir")),
             "{:.2f}%".format(100.0 * eer) if isinstance(eer, (int, float)) else "n/d",
             "{:.2f}%".format(100.0 * r1) if isinstance(r1, (int, float)) else "n/d"))
+    strata = ctx.get("strata") or {}
+    if strata:
+        lines += ["", "## Per strato di protocollo", "",
+                  "Un attraversamento singolo e una posa statica di gruppo sono protocolli "
+                  "diversi: qui sono separati, l'aggregato qui sopra li contiene entrambi.", "",
+                  "| Profilo | Strato | Sessioni | Eventi mate | Eventi non-mate | FPIR | FNIR |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"]
+        for prof in sorted(strata):
+            for label in sorted(strata[prof]):
+                row = strata[prof][label]
+                c = row.get("counts") or {}
+                lines.append("| {} | {} | {} | {} | {} | {} | {} |".format(
+                    prof, label, row.get("n_sessions"), c.get("mate_events"),
+                    c.get("non_mate_events"), _pct(row.get("fpir")), _pct(row.get("fnir"))))
+
+    coll = ctx.get("collisions") or {}
+    summary = coll.get("summary") or {}
+    if summary.get("n_sessions_with_collisions"):
+        lines += ["", "## Collisioni di identità", "",
+                  "Stessa identità assegnata a **due o più volti nello stesso fotogramma**. Non è "
+                  "un falso positivo come gli altri: in un controllo accessi due persone "
+                  "identificate insieme come la stessa è una condizione logicamente impossibile, e "
+                  "il sistema non la segnala perché assegna l'identità in modo **indipendente per "
+                  "ogni volto**, senza vincolo di unicità per fotogramma.", "",
+                  "*Accettata* = entrambi i volti sotto soglia. *Latente* = stesso best-match su "
+                  "due volti, con almeno uno respinto: l'ambiguità c'è già, la nasconde la soglia.",
+                  "",
+                  "| Sessione | Frame | Accettate | % | Latenti | Identità | Volti insieme | Margine mediano |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for r in summary.get("sessions") or []:
+            share = r.get("share_accepted")
+            lines.append("| {} | {} | {} | {} | {} | {} | {} | {} |".format(
+                r["session_id"], r["n_frames"], r["frames_accepted"],
+                "{:.0f}%".format(100.0 * share) if isinstance(share, float) else "n/d",
+                r["frames_latent"], r.get("identity") or "—", r.get("max_simultaneous") or "—",
+                "{:.3f}".format(r["median_margin"]) if isinstance(r.get("median_margin"), float)
+                else "n/d"))
+        lines += ["",
+                  "**Lavoro futuro** (non implementato: l'esperimento è concluso e la pipeline di "
+                  "inferenza non va toccata): assegnazione uno-a-uno per fotogramma — un "
+                  "assegnamento di costo minimo sulle distanze invece di un argmin indipendente "
+                  "per volto — oppure un flag di ambiguità quando due volti condividono lo stesso "
+                  "best-match sotto soglia."]
+
     deltas = ctx.get("deltas") or {}
     if deltas:
         lines += ["", "## Confronto Optimized − Standard", "",
@@ -216,6 +273,27 @@ def export_campaign(folder: str, root: Optional[Path] = None) -> dict:
         per_profile[prof] = {"n_sessions": len(subset), "metrics": metrics,
                              "sessions": [s["session_id"] for s in subset]}
 
+    # Strata: a static group pose and a single crossing are different protocols, and an aggregate
+    # that silently mixes them hides that. The headline numbers above are unchanged; this is an
+    # extra view on the same sessions.
+    strata: Dict[str, Dict[str, dict]] = {}
+    for prof, entry in per_profile.items():
+        subset = [s for s in included if (s.get("profile") or "standard") == prof]
+        rows = {}
+        for stratum, label in (("crossing", "attraversamento-singolo"), ("common", "gruppo-statico")):
+            part = sorted((s for s in subset if (s.get("session_type") or "crossing") == stratum),
+                          key=lambda s: s["session_id"])
+            if not part:
+                continue
+            m = _combine_metrics(part)
+            rows[label] = {"n_sessions": len(part),
+                           "sessions": [s["session_id"] for s in part],
+                           "fpir": (m or {}).get("fpir"), "fnir": (m or {}).get("fnir"),
+                           "eer": (m or {}).get("eer"), "rank1": (m or {}).get("rank1"),
+                           "counts": (m or {}).get("counts")}
+        if rows:
+            strata[prof] = rows
+
     deltas = {}
     std, opt = per_profile.get("standard"), per_profile.get("optimized-tx2")
     if std and opt and std.get("metrics") and opt.get("metrics"):
@@ -254,6 +332,8 @@ def export_campaign(folder: str, root: Optional[Path] = None) -> dict:
                      for p, e in sorted(per_profile.items())},
         "deltas_optimized_minus_standard": deltas,
     }
+    if strata:
+        comparison["strata"] = strata
     _write("comparison.json", json.dumps(comparison, indent=2, ensure_ascii=False, sort_keys=True))
     _write("comparison.csv", _comparison_csv(per_profile))
     _write("review_state.json", json.dumps(state, indent=2, ensure_ascii=False, sort_keys=True))
@@ -261,6 +341,15 @@ def export_campaign(folder: str, root: Optional[Path] = None) -> dict:
     telemetry = _telemetry(included)
     if telemetry:
         _write("telemetry.json", json.dumps(telemetry, indent=2, ensure_ascii=False, sort_keys=True))
+
+    # Identity collisions: an entry of its own, because it is not a false positive among others —
+    # two people called the same person at the same instant is logically impossible downstream.
+    collisions = _collisions(included, folder, root)
+    if collisions["summary"]["n_sessions_with_collisions"]:
+        _write("collisions.json", json.dumps(
+            {"summary": collisions["summary"], "sessions": collisions["reports"]},
+            indent=2, ensure_ascii=False, sort_keys=True))
+        _write("collisions.csv", collisions["csv"])
 
     excluded_detail = {sid: (state["sessions"].get(sid) or {}).get("reason", "")
                        for sid in sorted(excluded)}
@@ -277,6 +366,7 @@ def export_campaign(folder: str, root: Optional[Path] = None) -> dict:
         "profiles": sorted(per_profile.keys()),
         "reviewed": sum(1 for s in included
                         if (state["sessions"].get(s["session_id"]) or {}).get("reviewed")),
+        "collisions": collisions["summary"],
         "schema": "faceid-review-export/1",
     }
     _write("MANIFEST.json", json.dumps(manifest, indent=2, ensure_ascii=False, sort_keys=True))
@@ -285,7 +375,7 @@ def export_campaign(folder: str, root: Optional[Path] = None) -> dict:
         "exported_at": stamp.strftime("%Y-%m-%d %H:%M:%S"), "git_commit": manifest["git_commit"],
         "root": str(root), "per_profile": per_profile, "deltas": deltas,
         "telemetry": telemetry, "n_included": len(included), "n_excluded": len(excluded),
-        "excluded_detail": excluded_detail,
+        "excluded_detail": excluded_detail, "strata": strata, "collisions": collisions,
     }))
     logger.success("[Review] Export completato: {} ({} sessioni incluse)".format(out_dir, len(included)))
     return {"dir": str(out_dir), "n_included": len(included), "n_excluded": len(excluded),

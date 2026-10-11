@@ -100,6 +100,16 @@ def scan_sessions(root: Optional[Path] = None) -> List[dict]:
     return out
 
 
+def _review_label_rows(session_dir: Path, session_id: str) -> List[dict]:
+    """Review-side labels for one session, or nothing when the campaign has none."""
+    try:
+        from core.review_tracks import campaign_of, label_rows
+        folder = campaign_of(session_dir)
+        return label_rows(folder, session_id, root=session_dir.parent.parent) if folder else []
+    except Exception:
+        return []
+
+
 def _combine_metrics(sessions: List[dict], preset: Optional[str] = None) -> Optional[dict]:
     """Concatenate the JSONL of `sessions` (optionally only detections of `preset`) into a temp
     session dir and run the standard metric computation over the union."""
@@ -119,6 +129,11 @@ def _combine_metrics(sessions: List[dict], preset: Optional[str] = None) -> Opti
                         det.write(json.dumps(rec) + "\n")
                         any_det = True
                     for rec in _read_jsonl(sd / "labels.jsonl"):
+                        rec["camera_id"] = f"{sid}::{rec.get('camera_id')}"
+                        lab.write(json.dumps(rec) + "\n")
+                    # Ground truth assigned during offline review lives beside review_state.json,
+                    # never inside the session: pull it in here so it counts like any other label.
+                    for rec in _review_label_rows(sd, sid):
                         rec["camera_id"] = f"{sid}::{rec.get('camera_id')}"
                         lab.write(json.dumps(rec) + "\n")
         if not any_det:

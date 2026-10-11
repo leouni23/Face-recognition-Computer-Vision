@@ -1076,6 +1076,121 @@ il precedente — `comparison.json|csv`, `metrics_*.json`, `det_*.csv`, `cmc_*.c
 `review_state.json` invariato (stesso SHA-1) dopo lo stop e il riavvio dell'app, con i 36 verdetti e
 le 8 esclusioni al loro posto. Nessun file Python toccato.
 
+### 11.17 Sessioni di gruppo: `face_id` non è una persona, tracce ricostruite, collisioni di identità
+
+Durante la revisione di una **sessione di gruppo frontale** (gemelli omozigoti affiancati, uno
+iscritto e uno no) il sistema assegna la **stessa identità a due volti distinti nello stesso
+fotogramma**, senza alcun segnale di errore. Per poter etichettare quella scena è servito prima
+verificare se le "tracce" del pannello corrispondono a persone reali. Non vi corrispondono.
+
+#### La convenzione delle bounding box: `(top, right, bottom, left)`
+
+Non è `[x1,y1,x2,y2]`: il primo record di una sessione 1920×1080 ha `bbox [324, 1521, 410, 1460]`
+e 1521 è fuori da un'altezza di 1080. Testate le permutazioni plausibili su tutti i 739 record di
+una sessione, **solo `(top, right, bottom, left)`** dà 739/739 riquadri validi (w mediana 62 px,
+h 87 px). Riscontro empirico senza disegnare nulla: il video registrato è **già annotato**, quindi
+si estraggono i pixel del riquadro e si confrontano con il record —
+
+| | L | T | R | B |
+| --- | --- | --- | --- | --- |
+| pixel del riquadro nel video (frame 20) | 1454 | 314 | 1519 | 403 |
+| record `face_id=1` letto come (T,R,B,L) | 1455 | 314 | 1517 | 401 |
+
+Scarto di 1-2 px, dovuto alla compressione. La convenzione è dichiarata anche nel codice
+(`core/detector.py` `FaceLocation`, `core/tracker.py`), ma qui è **misurata**.
+
+#### `face_id` è l'indice del volto nel fotogramma, non una persona
+
+`core/validation.py` lo assegna con `for face_id, d in enumerate(details)`. Con un solo soggetto
+in scena vale sempre 0 e non cambia niente; **con un gruppo l'ordine varia fra fotogrammi**. Il
+tracker del profilo optimized non aiuta: serve solo a riusare l'embedding, **non nomina i record**
+— quindi l'instabilità c'è in **entrambi** i profili.
+
+I soggetti sono indicati con l'etichetta di sedia della sessione (S1-S3 iscritti, U1-U2 non
+iscritti): nel repo pubblico non compare alcun nome. S1 è il gemello iscritto.
+
+| sessione | tracker | `face_id=0` copre | identità viste su `face_id=0` |
+| --- | --- | --- | --- |
+| gruppo-frontale standard | no | x 324…1497 | Sconosciuto 113, S1 19, S2 14, S3 5 |
+| gruppo-frontale optTX2 | sì | x 353…1861 | Sconosciuto 184, S1 106, S3 25, S2 2 |
+
+Raggruppare gli eventi per `face_id` mescolerebbe persone diverse, e l'identità assegnata a una
+"traccia" così sarebbe **verità a terra inventata**.
+
+#### Tracce ricostruite a posteriori (`core/review_tracks.py`)
+
+Si riusa lo **stesso** tracker IoU del profilo optimized (`core/tracker.py`, `FaceTracker`,
+IoU 0.3) in post-processing sui record ordinati per frame, con `max_age` allineato a
+`_EVENT_GAP_FRAMES`. Il tracker viene fatto girare anche sui fotogrammi **senza rilevamenti**, che
+è ciò che fa invecchiare una traccia attraverso un buco, come dal vivo.
+
+Una traccia è marcata **non etichettabile** per tre motivi, tutti conservativi: meno di 3 frame;
+densità sotto il 50% (`n` rilevamenti su `last-first+1` frame — la traccia è sopravvissuta solo
+scavalcando buchi); salto di posizione fra fotogrammi consecutivi oltre mezza faccia. In UI compare
+barrata e **rifiuta l'etichetta**: meglio non misurare che misurare una cosa inventata.
+
+Sulle quattro sessioni frontali statiche la ricostruzione è netta — 5 tracce dominanti che coprono
+il 96-99% dei record, persone ferme con separazione fra posizioni di 156-309 px contro un jitter
+interno di 25-33 px. **Controllo sulle sessioni laterali** (dove i soggetti camminano): la
+ricostruzione si frammenta pesantemente — l'IoU non aggancia chi si muove veloce — ma fra le tracce
+giudicate sane **nessuna** mescola persone diverse. La regola rifiuta invece di inventare, che è il
+comportamento voluto.
+
+**Dove vivono tracce ed etichette**: `review_tracks.json` e `review_labels.json`, accanto a
+`review_state.json` nella cartella della campagna. **Nessun `labels.jsonl` viene scritto dentro le
+sessioni**: la copia dell'esperimento resta byte-identica (verificato con lo sha256 di tutti i
+1022 file, prima e dopo). Le etichette di revisione entrano nel calcolo solo al momento delle
+metriche, tramite `core/compare.py::_combine_metrics` e il parametro facoltativo `extra_labels` di
+`compute_session_metrics` (con `None`, il default, il comportamento è identico a prima).
+
+Nota collegata: in modalità archivio il calcolo metriche di una singola sessione ora avviene **in
+memoria**, senza più scrivere `metrics.json` / `det_curve.csv` / `cmc.csv` dentro la cartella della
+sessione — era l'ultima via per cui la revisione poteva modificare l'albero dati.
+
+#### Collisioni di identità (`core/collisions.py`)
+
+Due livelli, entrambi nell'export (`collisions.json`, `collisions.csv`, sezione in `REPORT.md`):
+
+- **accettata** — due volti con lo stesso `predicted_person_id`, entrambi sotto soglia: la
+  collisione è viva, è quella che si vede a schermo;
+- **latente** — stesso `best_match_person_id` su due volti con almeno uno respinto: l'ambiguità
+  c'è già, la nasconde solo la soglia.
+
+Misure sulla campagna finale: **143 fotogrammi su 151 (95%)** nella frontale standard, **100 su
+317 (32%)** nella frontale optTX2, sempre con l'identità di S1 (il gemello iscritto) su due volti. Le laterali non
+hanno collisioni accettate ma ne hanno **375 latenti**. Il gemello non iscritto, nelle quattro
+registrazioni frontali, sta sempre a distanza mediana **0.46-0.51** contro lo **0.21-0.27** del
+gemello iscritto: esattamente sul confine di decisione (soglia 0.50). Con `buffalo_l` viene
+accettato nel 95% dei fotogrammi, con `buffalo_s` nel 33%.
+
+**Osservazione architetturale** (documentata, *non* implementata — l'esperimento è concluso e la
+pipeline di inferenza non va toccata): l'identità è assegnata **indipendentemente per ogni volto**,
+senza vincolo di unicità per fotogramma. In un controllo accessi due persone identificate insieme
+come la stessa è una condizione logicamente impossibile, e il sistema non la segnala.
+**Lavori futuri**: assegnamento uno-a-uno per fotogramma (costo minimo sulle distanze invece di un
+argmin indipendente per volto), oppure un flag di ambiguità quando due volti condividono lo stesso
+best-match sotto soglia.
+
+#### Trattamento nelle metriche
+
+Le due sessioni frontali di gruppo **non contribuivano a nessun numero**: nessuna verità a terra nei
+record, nessun `labels.jsonl`, quindi `labelled_detections: 0` e `total_events: 0`. Etichettarle
+per traccia **aggiunge** una misura che mancava, non corregge un numero sbagliato. L'export ora
+riporta anche una vista **per strato di protocollo** (`attraversamento-singolo` contro
+`gruppo-statico`), perché una posa statica prolungata e un attraversamento non sono la stessa cosa
+e un aggregato che le fonde senza dirlo le confonde.
+
+#### Limite scoperto: verità a terra per-frame nelle sessioni di gruppo *laterali*
+
+Le due sessioni di gruppo laterali sono registrate come `crossing`, quindi la verità a terra del
+soggetto dichiarato viene applicata **a tutti i volti del fotogramma**: in 189 fotogrammi su 189
+con più volti, cinque persone diverse portano la stessa etichetta. Non è un difetto del
+riconoscimento ma dell'etichettatura automatica, e quelle due sessioni **sono dentro** le metriche
+pubblicate. Impatto misurato togliendole dall'aggregato: FNIR standard 0.3846 → 0.3611, optimized
+0.5676 → 0.5556; EER 0.1445 → 0.1389 e 0.1644 → 0.1528. Le tracce non sono ricostruibili in modo
+affidabile (soggetti in movimento, frammentazione), quindi la strada coerente è **escluderle dal
+calcolo quantitativo** registrandone il motivo — decisione dell'operatore, non automatica.
+
 ---
 
 ## 12. Bot Telegram

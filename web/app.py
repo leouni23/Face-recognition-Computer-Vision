@@ -1050,6 +1050,12 @@ def validation_session(session_id: str):
     return jsonify(json.loads(manifest.read_text(encoding="utf-8")))
 
 
+def _campaign_of(session_dir):
+    """The campaign folder a session belongs to, or None for a legacy flat session."""
+    parent = session_dir.parent
+    return parent.name if (parent / "campaign.json").is_file() else None
+
+
 @app.route("/api/validation/<session_id>/detections")
 def validation_detections(session_id: str):
     d = _session_dir(session_id)
@@ -1066,9 +1072,24 @@ def validation_detections(session_id: str):
             labels[k] = {"non_mate": True}
         elif r.get("true_person_id") is not None:
             labels[k] = {"true_person_id": int(r["true_person_id"])}
+    # Review-side ground truth and reconstructed tracks (campaign store, outside the session).
+    review_labels, tmap = {}, {}
+    folder = _campaign_of(d)
+    if folder:
+        from core.review_tracks import det_key, session_labels, track_map
+        tmap = track_map(folder, session_id, root=d.parent.parent)
+        for key, truth in session_labels(folder, session_id, root=d.parent.parent).items():
+            review_labels[key] = ({"non_mate": True} if truth.get("non_mate") is True
+                                  else {"true_person_id": int(truth["true_person_id"])}
+                                  if truth.get("true_person_id") is not None else None)
     for det in dets:
         k = (str(det["camera_id"]), int(det["frame_index"]), int(det["face_id"]))
-        if k in labels:                              # manual label wins (correction / common)
+        rk = "{}|{}|{}".format(k[0], k[1], k[2])
+        if tmap:
+            det["track_id"] = tmap.get(rk)
+        if review_labels.get(rk):                    # review label wins: it is the latest word
+            det["truth"] = review_labels[rk]
+        elif k in labels:                            # then a manual labels.jsonl entry
             det["truth"] = labels[k]
         elif det.get("non_mate") is True:            # else automatic GT from the run context
             det["truth"] = {"non_mate": True}
@@ -1110,11 +1131,96 @@ def validation_save_labels(session_id: str):
     return jsonify({"saved": len(rows)})
 
 
+@app.route("/api/validation/<session_id>/tracks", methods=["GET", "POST"])
+def validation_tracks(session_id: str):
+    """Reconstructed person-tracks for a multi-face session.
+
+    `face_id` is the index of a face inside one frame, not a person: with several people in scene
+    it is not stable, so the panel cannot group events by it without inventing ground truth. POST
+    rebuilds the tracks from the boxes (IoU, same tracker as the optimized profile); GET returns
+    what is stored. Nothing is written inside the session: the store lives in the campaign folder.
+    """
+    d = _session_dir(session_id)
+    if d is None:
+        return jsonify({"error": "Sessione non trovata"}), 404
+    folder = _campaign_of(d)
+    if not folder:
+        return jsonify({"error": "Sessione fuori da una campagna: nessuno stato di revisione"}), 400
+    from core.review_tracks import build_tracks, session_tracks
+    root = d.parent.parent
+    if request.method == "POST":
+        try:
+            meta = json.loads((d / "session.json").read_text(encoding="utf-8"))
+            threshold = float(meta.get("threshold") or 0.5)
+        except Exception:
+            threshold = 0.5
+        build_tracks(folder, session_id, d, threshold=threshold, root=root)
+    entry = session_tracks(folder, session_id, root=root)
+    if not entry:
+        return jsonify({"built": False, "tracks": []})
+    slim = [{k: t[k] for k in ("track_id", "camera_id", "n", "first_frame", "last_frame",
+                               "x_min", "x_max", "median_distance", "accepted", "predicted",
+                               "ambiguous", "ambiguous_reason")}
+            for t in entry.get("tracks") or []]
+    return jsonify({"built": True, "built_at": entry.get("built_at"), "params": entry.get("params"),
+                    "n_tracks": entry.get("n_tracks"), "tracks": slim})
+
+
+@app.route("/api/validation/<session_id>/review-labels", methods=["POST", "DELETE"])
+def validation_review_labels(session_id: str):
+    """Ground truth assigned during offline review, stored beside review_state.json.
+
+    Deliberately NOT `labels.jsonl`: the experiment copy must stay byte-identical, so review
+    annotations live in the campaign's own store and are merged in only at metric time.
+    """
+    d = _session_dir(session_id)
+    if d is None:
+        return jsonify({"error": "Sessione non trovata"}), 404
+    folder = _campaign_of(d)
+    if not folder:
+        return jsonify({"error": "Sessione fuori da una campagna: nessuno stato di revisione"}), 400
+    from core.review_tracks import clear_labels, save_labels
+    root = d.parent.parent
+    data = request.get_json(silent=True) or {}
+    if request.method == "DELETE":
+        keys = data.get("keys")
+        return jsonify({"removed": clear_labels(folder, session_id, keys, root=root)})
+    items = data.get("labels") if "labels" in data else [data]
+    rows = []
+    try:
+        for it in items:
+            row = {"camera_id": str(it["camera_id"]), "frame_index": int(it["frame_index"]),
+                   "face_id": int(it["face_id"])}
+            if it.get("track_id") is not None:
+                row["track_id"] = int(it["track_id"])
+            if it.get("non_mate") is True:
+                row["non_mate"] = True
+            elif it.get("true_person_id") is not None:
+                row["true_person_id"] = int(it["true_person_id"])
+            else:
+                return jsonify({"error": "Label senza identità vera (true_person_id o non_mate)"}), 400
+            rows.append(row)
+    except (KeyError, TypeError, ValueError):
+        return jsonify({"error": "Payload label non valido"}), 400
+    return jsonify({"saved": save_labels(folder, session_id, rows, root=root)})
+
+
 @app.route("/api/validation/<session_id>/metrics", methods=["POST"])
 def validation_compute_metrics(session_id: str):
     d = _session_dir(session_id)
     if d is None:
         return jsonify({"error": "Sessione non trovata"}), 404
+    from core.review import archive_mode
+    folder = _campaign_of(d)
+    extra = []
+    if folder:
+        from core.review_tracks import label_rows
+        extra = label_rows(folder, session_id, root=d.parent.parent)
+    if archive_mode()["archive"]:
+        # Archive = read-only: compute in memory instead of writing metrics.json/det_curve.csv/
+        # cmc.csv into the copied session. The export is the artefact, not the session folder.
+        from core.validation_metrics import compute_session_metrics
+        return jsonify(compute_session_metrics(d, extra_labels=extra))
     return jsonify(compute_and_export(d))
 
 

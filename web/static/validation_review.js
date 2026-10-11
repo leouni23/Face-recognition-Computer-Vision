@@ -8,6 +8,9 @@ let detections = [], cameras = [], curCam = null, segments = [];
 let curIndex = 0, maxIndex = 0, t0ms = null;
 let playTimer = null, detChart = null, cmcChart = null;
 let noVideo = false;   // session recorded no footage → hide the frame player, review via timeline only
+// Tracce ricostruite lato revisione (vuote finché non vengono costruite): servono solo alle
+// sessioni multi-volto, dove `face_id` non identifica una persona.
+let tracksInfo = null, ambiguousTracks = {}, useReviewStore = false;
 
 // ── Sessions ───────────────────────────────────────────────────────────────
 function refreshSessions() {
@@ -25,6 +28,7 @@ function loadSession() {
   stopPlay();
   sessionId = document.getElementById('session-sel').value || null;
   detections = []; segments = []; curIndex = 0; maxIndex = 0; t0ms = null; gallery = []; threshold = null;
+  tracksInfo = null; ambiguousTracks = {}; useReviewStore = false;
   if (detChart) { detChart.destroy(); detChart = null; }
   if (cmcChart) { cmcChart.destroy(); cmcChart = null; }
   document.getElementById('metrics-out').classList.add('hidden');
@@ -36,8 +40,15 @@ function loadSession() {
   Promise.all([
     fetch(`/api/validation/${encodeURIComponent(sessionId)}/session`).then(r => r.json()).catch(() => ({})),
     fetch(`/api/validation/${encodeURIComponent(sessionId)}/detections`).then(r => r.json()),
-  ]).then(([manifest, dets]) => {
+    fetch(`/api/validation/${encodeURIComponent(sessionId)}/tracks`).then(r => r.json()).catch(() => null),
+  ]).then(([manifest, dets, tracks]) => {
     gallery = manifest.enrolled || [];
+    useReviewStore = !!manifest.campaign_id;
+    tracksInfo = tracks && tracks.built ? tracks : null;
+    ambiguousTracks = {};
+    (tracksInfo ? tracksInfo.tracks : []).forEach(t => {
+      if (t.ambiguous) ambiguousTracks[t.track_id] = t.ambiguous_reason || 'traccia ambigua';
+    });
     threshold = manifest.threshold;
     noVideo = manifest.record_video === false;
     document.getElementById('player-block').classList.toggle('hidden', noVideo);
@@ -51,7 +62,52 @@ function loadSession() {
     cameras = [...new Set(dets.map(d => String(d.camera_id)))].sort();
     document.getElementById('cam-sel').innerHTML = cameras.map(c => `<option value="${esc(c)}">camera ${esc(c)}</option>`).join('');
     switchCamera();
+    renderTrackBadge();
   });
+}
+
+// Quanti volti al massimo convivono in un fotogramma: sotto 2 il raggruppamento per face_id è
+// già corretto (un volto per frame → face_id sempre 0) e non serve ricostruire niente.
+function maxFacesPerFrame() {
+  const perFrame = {};
+  detections.forEach(d => {
+    if (String(d.camera_id) !== String(curCam)) return;
+    perFrame[d.frame_index] = (perFrame[d.frame_index] || 0) + 1;
+  });
+  return Object.values(perFrame).reduce((m, v) => Math.max(m, v), 0);
+}
+
+function renderTrackBadge() {
+  const el = document.getElementById('track-badge');
+  if (!el) return;
+  const multi = maxFacesPerFrame() > 1;
+  if (!multi && !tracksInfo) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+  el.classList.remove('hidden');
+  if (tracksInfo) {
+    const amb = Object.keys(ambiguousTracks).length;
+    el.className = 'rounded-xl border border-emerald-900/60 bg-emerald-950/30 p-2 text-[11px] text-emerald-300 flex flex-wrap items-center gap-2';
+    el.innerHTML = `<span><b>Tracce ricostruite per sovrapposizione (IoU)</b> — ${tracksInfo.n_tracks} tracce`
+      + (amb ? `, di cui <b>${amb} ambigue</b> (non etichettabili)` : '')
+      + ` · costruite il ${esc((tracksInfo.built_at || '').replace('T', ' '))}</span>`
+      + `<button class="ctrl text-[11px] ml-auto" onclick="buildTracks()">↻ Ricostruisci</button>`;
+  } else {
+    el.className = 'rounded-xl border border-amber-900/60 bg-amber-950/30 p-2 text-[11px] text-amber-300 flex flex-wrap items-center gap-2';
+    el.innerHTML = `<span><b>Raggruppamento per face_id</b> (indice del volto nel fotogramma). `
+      + `Questa sessione ha fino a ${maxFacesPerFrame()} volti insieme: con più persone in scena `
+      + `l'ordine cambia fra fotogrammi, quindi una "traccia" può mescolare persone diverse. `
+      + `Ricostruisci le tracce prima di assegnare la verità a terra.</span>`
+      + `<button class="ctrl text-[11px] ml-auto" onclick="buildTracks()">⌁ Ricostruisci tracce</button>`;
+  }
+}
+
+function buildTracks() {
+  if (!sessionId) return;
+  const el = document.getElementById('track-badge');
+  if (el) el.innerHTML = '<span class="text-gray-400">Ricostruzione in corso…</span>';
+  fetch(`/api/validation/${encodeURIComponent(sessionId)}/tracks`, { method: 'POST' })
+    .then(r => r.json())
+    .then(() => loadSession())
+    .catch(() => alert('Errore nella ricostruzione delle tracce.'));
 }
 
 function switchCamera() {
@@ -66,10 +122,16 @@ function switchCamera() {
   setupVideo();   // prova il player H.264 per questa camera (fallback ai frame JPEG)
 }
 
-// ── Events (one continuous appearance per face slot) ───────────────────────────
+// ── Events (one continuous appearance per person) ──────────────────────────────
+// ATTENZIONE: `face_id` è l'indice del volto DENTRO il fotogramma, non una persona seguita nel
+// tempo (core/validation.py lo assegna con enumerate). Con un solo soggetto in scena vale sempre
+// 0 e non cambia nulla; con un gruppo l'ordine varia fra fotogrammi e raggruppare per face_id
+// mescolerebbe persone diverse. Quando esistono tracce ricostruite (IoU, lato revisione) si
+// raggruppa su quelle: `track_id` arriva già sovrapposto alle detection dal server.
 function buildSegments(items) {
   const byFace = {};
-  items.forEach(it => { (byFace[it.d.face_id] = byFace[it.d.face_id] || []).push(it); });
+  const key = it => (it.d.track_id != null ? 't' + it.d.track_id : 'f' + it.d.face_id);
+  items.forEach(it => { (byFace[key(it)] = byFace[key(it)] || []).push(it); });
   const segs = [];
   Object.values(byFace).forEach(list => {
     list.sort((a, b) => a.d.frame_index - b.d.frame_index);
@@ -84,8 +146,11 @@ function buildSegments(items) {
 }
 function mkSeg(run) {
   const ds = run.map(r => r.d);
+  const tid = ds[0].track_id ?? null;
   return {
     idxs: run.map(r => r.i), faceId: ds[0].face_id,
+    trackId: tid, ambiguous: tid != null && !!ambiguousTracks[tid],
+    ambiguousReason: tid != null ? (ambiguousTracks[tid] || null) : null,
     first: ds[0].frame_index, last: ds[ds.length - 1].frame_index, nFrames: ds.length,
     meanDist: avg(ds.map(d => d.raw_cosine_distance).filter(x => x != null)),
     pred: mode(ds.map(d => d.predicted_identity)),
@@ -409,10 +474,30 @@ function renderEventBar() {
 }
 function assignTruth(personId) {
   const seg = currentSegment(); if (!seg || !sessionId) return;
+  // Traccia ambigua: l'associazione non è affidabile, assegnarle un'identità fabbricherebbe
+  // verità a terra. Si rifiuta invece di inventare.
+  if (seg.ambiguous) {
+    alert(`Traccia non etichettabile: ${seg.ambiguousReason}.\n\n`
+        + `Assegnarle un'identità significherebbe inventare la verità a terra. `
+        + `La traccia resta esclusa dal calcolo.`);
+    return;
+  }
+  if (maxFacesPerFrame() > 1 && !tracksInfo) {
+    alert('Sessione multi-volto senza tracce ricostruite: `face_id` non identifica una persona.\n\n'
+        + 'Ricostruisci prima le tracce, altrimenti l\'etichetta finirebbe su una "traccia" che '
+        + 'mescola persone diverse.');
+    return;
+  }
   const truth = personId == null ? { non_mate: true } : { true_person_id: Number(personId) };
   seg.idxs.forEach(i => detections[i].truth = truth);
-  const labels = seg.idxs.map(i => { const d = detections[i]; return { camera_id: d.camera_id, frame_index: d.frame_index, face_id: d.face_id, ...truth }; });
-  fetch(`/api/validation/${encodeURIComponent(sessionId)}/labels`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ labels }) }).catch(() => alert('Errore salvataggio.'));
+  const labels = seg.idxs.map(i => { const d = detections[i]; return { camera_id: d.camera_id, frame_index: d.frame_index, face_id: d.face_id, track_id: d.track_id ?? null, ...truth }; });
+  // Dentro una campagna le etichette vanno nello store di revisione (accanto a review_state.json):
+  // la copia dell'esperimento non va scritta. Fuori da una campagna resta il labels.jsonl storico.
+  const url = useReviewStore ? `/api/validation/${encodeURIComponent(sessionId)}/review-labels`
+                             : `/api/validation/${encodeURIComponent(sessionId)}/labels`;
+  fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ labels }) })
+    .then(r => { if (!r.ok) throw new Error(); })
+    .catch(() => alert('Errore salvataggio.'));
   renderEventBar(); renderTimeline(); gotoEvent(1);
 }
 
@@ -428,9 +513,12 @@ function renderTimeline() {
     const truthLabel = !t ? '<span class="text-gray-600">—</span>'
       : t.non_mate ? '<span class="text-sky-400">Non-mate</span>'
       : esc((gallery.find(g => g.id === t.true_person_id) || {}).name || ('#' + t.true_person_id));
+    const who = s.trackId != null
+      ? `<span class="text-[10px] ${s.ambiguous ? 'text-amber-500' : 'text-emerald-500'}" title="${esc(s.ambiguousReason || 'traccia ricostruita')}">T${s.trackId}${s.ambiguous ? ' ⚠' : ''}</span>`
+      : `<span class="text-[10px] text-gray-600">volto #${s.faceId}</span>`;
     return `<tr data-first="${s.first}" data-face="${s.faceId}" onclick="setFrame(${s.first})"
-        class="border-t border-gray-800/50 cursor-pointer ${cur && cur.first === s.first && cur.faceId === s.faceId ? 'cur' : ''}">
-      <td class="py-1.5 px-2">${vtime(s.first)}<span class="text-gray-600">–${vtime(s.last)}</span><br><span class="text-[10px] text-gray-600">f ${s.first}–${s.last}</span></td>
+        class="border-t border-gray-800/50 cursor-pointer ${s.ambiguous ? 'opacity-60' : ''} ${cur && cur.first === s.first && cur.faceId === s.faceId ? 'cur' : ''}">
+      <td class="py-1.5 px-2">${vtime(s.first)}<span class="text-gray-600">–${vtime(s.last)}</span><br><span class="text-[10px] text-gray-600">f ${s.first}–${s.last}</span> ${who}</td>
       <td class="py-1.5 px-2">${esc(s.pred)}</td>
       <td class="py-1.5 px-2 text-right">${s.nFrames}</td>
       <td class="py-1.5 px-2 text-[11px] text-gray-400">${esc(s.preset || '—')}</td>

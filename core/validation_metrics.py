@@ -375,10 +375,12 @@ def _slim(m: dict) -> dict:
     }
 
 
-def compute_session_metrics(session_dir: Path) -> dict:
+def compute_session_metrics(session_dir: Path, extra_labels: Optional[List[dict]] = None) -> dict:
+    """`extra_labels` are ground-truth rows held outside the session folder (offline review, which
+    never writes into the experiment tree). With None — the default — nothing changes at all."""
     detections = _read_jsonl(session_dir / "detections.jsonl")
     labels: Dict[Tuple, Tuple[bool, Optional[int]]] = {}
-    for r in _read_jsonl(session_dir / "labels.jsonl"):
+    for r in list(_read_jsonl(session_dir / "labels.jsonl")) + list(extra_labels or []):
         truth = _truth(r)
         if truth is not None:
             labels[_key(r)] = truth  # last write wins (re-labelling)
