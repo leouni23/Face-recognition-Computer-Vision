@@ -204,6 +204,36 @@ def _report_md(ctx: dict) -> str:
                   "per volto — oppure un flag di ambiguità quando due volti condividono lo stesso "
                   "best-match sotto soglia."]
 
+    from core.twin_analysis import report_lines as _twin_lines
+    lines += _twin_lines(ctx.get("twins") or {})
+
+    inv = ctx.get("inventory") or {}
+    if inv.get("sessions"):
+        rule = inv.get("rule") or {}
+        lines += ["", "## Sessioni multi-soggetto e regola di esclusione", "",
+                  "**Ambito**: {}. **Criterio**: {}. **Perché**: {}.".format(
+                      rule.get("scope"), rule.get("criterion"), rule.get("why")), "",
+                  "Nessuna sessione si esclude per l'esito del modello: il criterio guarda solo se la "
+                  "verità a terra per volto è misurabile, ed è valutato su **tutte** le sessioni "
+                  "dell'ambito, di entrambi i profili. La colonna *esito attuale* riporta ciò che la "
+                  "sessione produce oggi, così è visibile cosa si perde escludendola.", "",
+                  "| Sessione | Profilo | Copertura tracce sane | Criterio | Proposta | Esclusa ora | Esito attuale |",
+                  "| --- | --- | --- | --- | --- | --- | --- |"]
+        for r in inv["sessions"]:
+            outcome = r.get("current_outcome")
+            lines.append("| {} | {} | {:.0%} | {} | {} | {} | {} |".format(
+                r["session_id"], r.get("profile"), r.get("coverage") or 0.0, r["criterion"],
+                r["proposal"], "sì" if r["excluded"] else "no",
+                ", ".join("{} {}".format(k, v) for k, v in sorted(outcome.items())) if outcome
+                else "nessun evento"))
+        pending = [r["session_id"] for r in inv["sessions"]
+                   if r["proposal"] == "da escludere" and not r["excluded"]]
+        if pending:
+            lines += ["", "**Soddisfano il criterio ma sono ancora incluse** (decisione dell'operatore "
+                      "in sospeso): " + ", ".join("`{}`".format(s) for s in pending) + "."]
+        lines += ["", "Il FPIR quantitativo resta comunque sostenuto dagli **attraversamenti singoli** "
+                  "dei soggetti non iscritti, dove la verità a terra è una sola persona per sessione."]
+
     deltas = ctx.get("deltas") or {}
     if deltas:
         lines += ["", "## Confronto Optimized − Standard", "",
@@ -351,6 +381,21 @@ def export_campaign(folder: str, root: Optional[Path] = None) -> dict:
             indent=2, ensure_ascii=False, sort_keys=True))
         _write("collisions.csv", collisions["csv"])
 
+    # Look-alike pairs (twins): can any threshold separate them, and at what price on the enrolled
+    # subject's own crossings. Pure analysis, no metric changes.
+    from core.twin_analysis import analyse as _twins
+    twins = _twins(folder, included, root=root)
+    if twins["pairs"]:
+        _write("twin_analysis.json", json.dumps(twins, indent=2, ensure_ascii=False, sort_keys=True))
+
+    # Multi-subject sessions and the exclusion rule, evaluated on every one of them — included or
+    # not — so the export shows the rule was applied identically, with the outcome each would have.
+    from core.review_tracks import group_inventory
+    inventory = group_inventory(folder, root=root)
+    if inventory["sessions"]:
+        _write("group_inventory.json", json.dumps(inventory, indent=2, ensure_ascii=False,
+                                                  sort_keys=True))
+
     excluded_detail = {sid: (state["sessions"].get(sid) or {}).get("reason", "")
                        for sid in sorted(excluded)}
     manifest = {
@@ -376,6 +421,7 @@ def export_campaign(folder: str, root: Optional[Path] = None) -> dict:
         "root": str(root), "per_profile": per_profile, "deltas": deltas,
         "telemetry": telemetry, "n_included": len(included), "n_excluded": len(excluded),
         "excluded_detail": excluded_detail, "strata": strata, "collisions": collisions,
+        "twins": twins, "inventory": inventory,
     }))
     logger.success("[Review] Export completato: {} ({} sessioni incluse)".format(out_dir, len(included)))
     return {"dir": str(out_dir), "n_included": len(included), "n_excluded": len(excluded),

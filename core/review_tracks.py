@@ -244,27 +244,65 @@ def ambiguous_tracks(folder: str, session_id: str, root: Optional[Path] = None) 
 # ── review-side ground truth ───────────────────────────────────────────────────────────────────
 
 
-def save_labels(folder: str, session_id: str, rows: List[dict], root: Optional[Path] = None) -> int:
+def declared_truth(rec: dict) -> Optional[dict]:
+    """The ground truth written into a detection at recording time (run context or seating map)."""
+    if rec.get("non_mate") is True:
+        return {"non_mate": True}
+    if rec.get("true_person_id") is not None:
+        return {"true_person_id": int(rec["true_person_id"])}
+    return None
+
+
+def _same_truth(a: Optional[dict], b: Optional[dict]) -> bool:
+    if not a or not b:
+        return False
+    if a.get("non_mate") or b.get("non_mate"):
+        return bool(a.get("non_mate")) and bool(b.get("non_mate"))
+    return a.get("true_person_id") == b.get("true_person_id")
+
+
+def save_labels(folder: str, session_id: str, rows: List[dict],
+                declared: Optional[Dict[str, dict]] = None, reason: Optional[str] = None,
+                root: Optional[Path] = None) -> dict:
     """Store ground truth for a set of detections. Last write wins, per detection key.
 
     `rows` carry camera_id / frame_index / face_id plus either `true_person_id` or `non_mate`.
+    `declared` maps detection key → the GT written at recording time: when a label contradicts it,
+    the label is a **correction a posteriori** and keeps the original value and the motive, so the
+    export can say exactly what was changed and why. Without a declared GT it is an assignment.
     Nothing is written inside the session folder: the experiment copy stays byte-identical.
     """
     store = load_labels(folder, root)
     store.setdefault("schema", _SCHEMA_LABELS)
     sessions = store.setdefault("sessions", {})
     entry = sessions.setdefault(session_id, {})
+    now = datetime.now().isoformat(timespec="seconds")
+    n_corr = n_assign = n_confirm = 0
     for r in rows:
         key = det_key(r["camera_id"], r["frame_index"], r["face_id"])
         truth = {"non_mate": True} if r.get("non_mate") is True \
             else {"true_person_id": int(r["true_person_id"])}
-        truth["at"] = datetime.now().isoformat(timespec="seconds")
+        original = (declared or {}).get(key)
+        if original is None:
+            truth["kind"] = "assegnazione"
+            n_assign += 1
+        elif _same_truth(original, truth):
+            truth["kind"] = "conferma"
+            n_confirm += 1
+        else:
+            truth["kind"] = "correzione"
+            truth["original"] = original
+            if reason:
+                truth["reason"] = reason
+            n_corr += 1
+        truth["at"] = now
         if r.get("track_id") is not None:
             truth["track_id"] = int(r["track_id"])
         entry[key] = truth
-    store["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    store["updated_at"] = now
     _save_json(_campaign_dir(folder, root) / LABELS_FILE, store)
-    return len(rows)
+    return {"saved": len(rows), "corrections": n_corr, "assignments": n_assign,
+            "confirmations": n_confirm}
 
 
 def clear_labels(folder: str, session_id: str, keys: Optional[List[str]] = None,
@@ -314,3 +352,146 @@ def campaign_of(session_dir: Path) -> Optional[str]:
     """The campaign folder a session directory belongs to (its parent, when that is a campaign)."""
     parent = session_dir.parent
     return parent.name if (parent / "campaign.json").is_file() else None
+
+
+# ── group inventory + exclusion rule (applied identically to every session that meets it) ─────
+
+# A session is in scope when the protocol put more than one person in front of the camera: that is
+# read from the *declared* subjects, never from what the model did. Single crossings are out of
+# scope even when a stray background face appears — that case is documented separately.
+MIN_COVERAGE = 0.80
+EXCLUSION_REASON = ("GT non recuperabile: verità a terra per volto non affidabile né ricostruibile "
+                    "(copertura delle tracce sane {:.0%} < {:.0%})")
+
+
+def _faces_hist(dets: List[dict]) -> Dict[int, int]:
+    per: Dict[int, int] = {}
+    for d in dets:
+        per[int(d["frame_index"])] = per.get(int(d["frame_index"]), 0) + 1
+    hist: Dict[int, int] = {}
+    for n in per.values():
+        hist[n] = hist.get(n, 0) + 1
+    return hist
+
+
+def _unstable_face_ids(dets: List[dict]) -> Tuple[int, int]:
+    """face_ids carrying two or more identities with ≥10% share each: proof that face_id is not
+    following one person."""
+    by: Dict[int, Dict[str, int]] = {}
+    for d in dets:
+        slot = by.setdefault(int(d["face_id"]), {})
+        name = d.get("predicted_identity") or "?"
+        slot[name] = slot.get(name, 0) + 1
+    unstable = 0
+    for counts in by.values():
+        total = float(sum(counts.values()))
+        if sum(1 for v in counts.values() if v >= 0.1 * total) >= 2:
+            unstable += 1
+    return unstable, len(by)
+
+
+def _gt_mode(meta: dict, dets: List[dict]) -> str:
+    declared = [d for d in dets if declared_truth(d) is not None]
+    if not declared:
+        return "nessuna"
+    if meta.get("session_type") == "common" and any(d.get("subject_label") for d in declared):
+        return "posizionale"
+    return "run (stessa GT su tutti i volti del frame)"
+
+
+def session_inventory(session_dir: Path, folder: str, state: dict,
+                      root: Optional[Path] = None) -> Optional[dict]:
+    """One row of the group inventory, or None when the session is not in scope."""
+    from core.collisions import session_collisions
+    from core.validation_metrics import compute_session_metrics
+    try:
+        meta = json.loads((session_dir / "session.json").read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    subjects = meta.get("subjects_full") or []
+    if len(subjects) < 2:
+        return None
+    sid = meta.get("session_id", session_dir.name)
+    dets = _read_detections(session_dir)
+    rec = reconstruct(session_dir, float(meta.get("threshold") or 0.5)) if dets else {"tracks": []}
+    sound = [t for t in rec["tracks"] if not t["ambiguous"]]
+    coverage = (sum(t["n"] for t in sound) / float(len(dets))) if dets else 0.0
+    unstable, n_fid = _unstable_face_ids(dets)
+    coll = session_collisions(session_dir) if dets else {}
+    st = (state.get("sessions") or {}).get(sid) or {}
+    review = session_labels(folder, sid, root)
+    counts = None
+    if dets:
+        counts = compute_session_metrics(session_dir,
+                                         extra_labels=label_rows(folder, sid, root))["counts"]
+    if not dets:
+        criterion, proposal = "non misurabile (nessun rilevamento)", "da escludere"
+    elif coverage < MIN_COVERAGE:
+        criterion, proposal = "soddisfatto", "da escludere"
+    else:
+        criterion = "non soddisfatto"
+        n_frames = len({int(d["frame_index"]) for d in dets}) or 1
+        # People actually in scene = sound tracks present for at least 10% of the session.
+        in_scene = sum(1 for t in sound if t["n"] >= 0.1 * n_frames)
+        if _gt_mode(meta, dets).startswith("run"):
+            proposal = "da correggere"       # declared GT stamped on every face of the frame
+        elif in_scene > len(subjects):
+            proposal = "da correggere"       # fewer subjects declared than people in scene
+        else:
+            proposal = "etichettabile"
+    return {
+        "session_id": sid,
+        "profile": meta.get("profile") or (meta.get("performance") or {}).get("profile"),
+        "session_type": meta.get("session_type"),
+        "preset": (list((meta.get("presets") or {}).keys()) or [None])[0],
+        "start": meta.get("start"), "end": meta.get("end"),
+        "n_frames": len({int(d["frame_index"]) for d in dets}),
+        "n_records": len(dets),
+        "faces_per_frame": _faces_hist(dets),
+        "declared": [s.get("label") for s in subjects],
+        "gt_mode": _gt_mode(meta, dets) if dets else "—",
+        "labelled_declared": sum(1 for d in dets if declared_truth(d) is not None),
+        "labelled_review": len(review),
+        "face_id_unstable": unstable, "face_id_total": n_fid,
+        "tracks": len(rec["tracks"]), "tracks_sound": len(sound),
+        "coverage": round(coverage, 4),
+        "collisions_accepted": coll.get("n_frames_accepted_collision", 0),
+        "collisions_latent": coll.get("n_frames_latent_collision", 0),
+        "excluded": bool(st.get("excluded")), "exclusion_reason": st.get("reason"),
+        "gt_correction": st.get("gt_correction"),
+        "criterion": criterion,
+        "proposal": proposal,
+        "proposed_reason": (EXCLUSION_REASON.format(coverage, MIN_COVERAGE)
+                            if criterion == "soddisfatto" else
+                            "sessione vuota: nessun rilevamento da misurare" if not dets else None),
+        "current_outcome": ({k: v for k, v in (counts or {}).get("verdicts", {}).items() if v}
+                            if counts else None),
+        "current_events": ({"mate": counts.get("mate_events"), "non_mate": counts.get("non_mate_events")}
+                           if counts else None),
+    }
+
+
+def group_inventory(folder: str, root: Optional[Path] = None) -> dict:
+    """Every multi-subject session of a campaign, with the exclusion rule evaluated on each."""
+    from core.review import load_state
+    camp = _campaign_dir(folder, root)
+    state = load_state(folder)
+    rows = []
+    for sd in sorted(p for p in camp.iterdir() if p.is_dir()):
+        row = session_inventory(sd, folder, state, root)
+        if row is not None:
+            rows.append(row)
+    return {
+        "campaign": folder,
+        "rule": {
+            "scope": "sessioni con almeno 2 soggetti dichiarati a monte (definito dal protocollo, "
+                     "non dall'esito)",
+            "criterion": "copertura delle tracce sane < {:.0%} dei record, oppure nessun rilevamento"
+                         .format(MIN_COVERAGE),
+            "min_coverage": MIN_COVERAGE,
+            "why": "senza tracce affidabili la verità a terra per volto non è ricostruibile: "
+                   "assegnarla sarebbe inventarla",
+        },
+        "sessions": rows,
+        "meeting_criterion": [r["session_id"] for r in rows if r["proposal"] == "da escludere"],
+    }

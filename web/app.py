@@ -904,6 +904,17 @@ def review_compare_api(folder: str):
     return jsonify(result)
 
 
+@app.route("/api/review/<folder>/group-inventory")
+def review_group_inventory_api(folder: str):
+    """Every multi-subject session of the campaign with the exclusion rule evaluated on each
+    (never writes). The exclusion itself stays an operator action."""
+    from core.review import campaign_dir
+    from core.review_tracks import group_inventory
+    if campaign_dir(folder) is None:
+        return jsonify({"error": "Campagna non trovata"}), 404
+    return jsonify(group_inventory(folder))
+
+
 @app.route("/api/review/<folder>/recovery")
 def review_recovery_preview_api(folder: str):
     """Preview (never writes): which sessions a recovery would confirm and which it would exclude,
@@ -1102,6 +1113,11 @@ def validation_detections(session_id: str):
 
 @app.route("/api/validation/<session_id>/labels", methods=["POST"])
 def validation_save_labels(session_id: str):
+    # Writes labels.jsonl INSIDE the session folder: in archive mode that is the experiment copy,
+    # which must stay read-only. Review labels go through /review-labels instead.
+    blocked = _archive_guard()
+    if blocked:
+        return blocked
     d = _session_dir(session_id)
     if d is None:
         return jsonify({"error": "Sessione non trovata"}), 404
@@ -1166,6 +1182,27 @@ def validation_tracks(session_id: str):
                     "n_tracks": entry.get("n_tracks"), "tracks": slim})
 
 
+@app.route("/api/validation/<session_id>/inventory")
+def validation_session_inventory(session_id: str):
+    """This session's row of the group inventory: GT mode, track coverage, exclusion rule and the
+    proposal. `in_scope: false` for single-subject sessions (the rule does not apply to them)."""
+    d = _session_dir(session_id)
+    if d is None:
+        return jsonify({"error": "Sessione non trovata"}), 404
+    folder = _campaign_of(d)
+    if not folder:
+        return jsonify({"in_scope": False})
+    from core.review import load_state
+    from core.review_tracks import MIN_COVERAGE, session_inventory
+    row = session_inventory(d, folder, load_state(folder), root=d.parent.parent)
+    if row is None:
+        return jsonify({"in_scope": False})
+    row["in_scope"] = True
+    row["campaign"] = folder
+    row["min_coverage"] = MIN_COVERAGE
+    return jsonify(row)
+
+
 @app.route("/api/validation/<session_id>/review-labels", methods=["POST", "DELETE"])
 def validation_review_labels(session_id: str):
     """Ground truth assigned during offline review, stored beside review_state.json.
@@ -1202,7 +1239,40 @@ def validation_review_labels(session_id: str):
             rows.append(row)
     except (KeyError, TypeError, ValueError):
         return jsonify({"error": "Payload label non valido"}), 400
-    return jsonify({"saved": save_labels(folder, session_id, rows, root=root)})
+
+    # GT declared at recording time, per detection: a label that contradicts it is a correction
+    # a posteriori, and a correction without a motive is refused.
+    from core.review_tracks import _same_truth, declared_truth, det_key
+    wanted = {det_key(r["camera_id"], r["frame_index"], r["face_id"]) for r in rows}
+    declared = {}
+    for rec in _read_jsonl_file(d / "detections.jsonl"):
+        k = det_key(rec.get("camera_id"), rec["frame_index"], rec["face_id"])
+        if k in wanted:
+            t = declared_truth(rec)
+            if t is not None:
+                declared[k] = t
+    reason = (data.get("reason") or "").strip() or None
+    contradicts = any(
+        not _same_truth(declared[det_key(r["camera_id"], r["frame_index"], r["face_id"])],
+                        {"non_mate": True} if r.get("non_mate") else
+                        {"true_person_id": r.get("true_person_id")})
+        for r in rows if det_key(r["camera_id"], r["frame_index"], r["face_id"]) in declared)
+    if contradicts and not reason:
+        return jsonify({"error": "Questa etichetta contraddice la verità a terra dichiarata a monte: "
+                                 "è una correzione a posteriori e richiede un motivo.",
+                        "needs_reason": True}), 400
+    out = save_labels(folder, session_id, rows, declared=declared, reason=reason, root=root)
+    if out["corrections"]:
+        from datetime import datetime as _dt
+        from core.review import load_state, update_sessions
+        prev = ((load_state(folder).get("sessions") or {}).get(session_id) or {}).get("gt_correction") or {}
+        update_sessions(folder, [session_id], gt_correction={
+            "reason": reason,
+            "kind": data.get("error_kind") or prev.get("kind") or "gt dichiarata errata a monte",
+            "n_labels": int(prev.get("n_labels") or 0) + out["corrections"],
+            "at": _dt.now().isoformat(timespec="seconds"),
+        })
+    return jsonify(out)
 
 
 @app.route("/api/validation/<session_id>/metrics", methods=["POST"])

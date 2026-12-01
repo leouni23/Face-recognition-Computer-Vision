@@ -11,6 +11,8 @@ let noVideo = false;   // session recorded no footage → hide the frame player,
 // Tracce ricostruite lato revisione (vuote finché non vengono costruite): servono solo alle
 // sessioni multi-volto, dove `face_id` non identifica una persona.
 let tracksInfo = null, ambiguousTracks = {}, useReviewStore = false;
+// Riga dell'inventario di gruppo per questa sessione: regola di esclusione e proposta.
+let sessionInv = null;
 
 // ── Sessions ───────────────────────────────────────────────────────────────
 function refreshSessions() {
@@ -28,7 +30,7 @@ function loadSession() {
   stopPlay();
   sessionId = document.getElementById('session-sel').value || null;
   detections = []; segments = []; curIndex = 0; maxIndex = 0; t0ms = null; gallery = []; threshold = null;
-  tracksInfo = null; ambiguousTracks = {}; useReviewStore = false;
+  tracksInfo = null; ambiguousTracks = {}; useReviewStore = false; sessionInv = null;
   if (detChart) { detChart.destroy(); detChart = null; }
   if (cmcChart) { cmcChart.destroy(); cmcChart = null; }
   document.getElementById('metrics-out').classList.add('hidden');
@@ -41,7 +43,9 @@ function loadSession() {
     fetch(`/api/validation/${encodeURIComponent(sessionId)}/session`).then(r => r.json()).catch(() => ({})),
     fetch(`/api/validation/${encodeURIComponent(sessionId)}/detections`).then(r => r.json()),
     fetch(`/api/validation/${encodeURIComponent(sessionId)}/tracks`).then(r => r.json()).catch(() => null),
-  ]).then(([manifest, dets, tracks]) => {
+    fetch(`/api/validation/${encodeURIComponent(sessionId)}/inventory`).then(r => r.json()).catch(() => null),
+  ]).then(([manifest, dets, tracks, inv]) => {
+    sessionInv = inv && inv.in_scope ? inv : null;
     gallery = manifest.enrolled || [];
     useReviewStore = !!manifest.campaign_id;
     tracksInfo = tracks && tracks.built ? tracks : null;
@@ -81,7 +85,7 @@ function renderTrackBadge() {
   const el = document.getElementById('track-badge');
   if (!el) return;
   const multi = maxFacesPerFrame() > 1;
-  if (!multi && !tracksInfo) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+  if (!multi && !tracksInfo && !sessionInv) { el.classList.add('hidden'); el.innerHTML = ''; return; }
   el.classList.remove('hidden');
   if (tracksInfo) {
     const amb = Object.keys(ambiguousTracks).length;
@@ -90,6 +94,12 @@ function renderTrackBadge() {
       + (amb ? `, di cui <b>${amb} ambigue</b> (non etichettabili)` : '')
       + ` · costruite il ${esc((tracksInfo.built_at || '').replace('T', ' '))}</span>`
       + `<button class="ctrl text-[11px] ml-auto" onclick="buildTracks()">↻ Ricostruisci</button>`;
+  } else if (!multi) {
+    // Nell'ambito della regola (≥2 soggetti dichiarati) ma senza fotogrammi multi-volto: niente
+    // da ricostruire, resta solo la riga dell'inventario.
+    el.className = 'rounded-xl border border-gray-800 bg-gray-950 p-2 text-[11px] text-gray-400 flex flex-wrap items-center gap-2';
+    el.innerHTML = `<span>Sessione con ${sessionInv ? sessionInv.declared.length : '≥2'} soggetti dichiarati, `
+      + `nessun fotogramma con più volti.</span>`;
   } else {
     el.className = 'rounded-xl border border-amber-900/60 bg-amber-950/30 p-2 text-[11px] text-amber-300 flex flex-wrap items-center gap-2';
     el.innerHTML = `<span><b>Raggruppamento per face_id</b> (indice del volto nel fotogramma). `
@@ -98,6 +108,43 @@ function renderTrackBadge() {
       + `Ricostruisci le tracce prima di assegnare la verità a terra.</span>`
       + `<button class="ctrl text-[11px] ml-auto" onclick="buildTracks()">⌁ Ricostruisci tracce</button>`;
   }
+  renderInventoryLine();
+}
+
+// Regola di esclusione (sessioni con ≥2 soggetti dichiarati): mostra copertura, criterio e
+// proposta. L'esclusione NON è automatica: il pulsante chiede conferma e registra il motivo.
+function renderInventoryLine() {
+  const el = document.getElementById('track-badge');
+  if (!el || !sessionInv) return;
+  const inv = sessionInv;
+  const color = inv.proposal === 'da escludere' ? 'text-rose-300'
+              : inv.proposal === 'da correggere' ? 'text-amber-300' : 'text-emerald-300';
+  const cov = Math.round(100 * (inv.coverage || 0));
+  let html = `<div class="w-full border-t border-gray-800/70 pt-1 mt-1 text-gray-400">`
+    + `GT: <b>${esc(inv.gt_mode)}</b> · tracce sane ${inv.tracks_sound}/${inv.tracks} · `
+    + `copertura <b>${cov}%</b> (soglia ${Math.round(100 * inv.min_coverage)}%) · `
+    + `proposta: <b class="${color}">${esc(inv.proposal)}</b>`;
+  if (inv.proposal === 'da correggere')
+    html += ` — la verità a terra dichiarata a monte non corrisponde alla scena: le etichette che la `
+         + `contraddicono vengono registrate come <b>correzioni a posteriori</b>, con motivo.`;
+  if (inv.excluded)
+    html += ` · <span class="text-gray-500">già esclusa: ${esc(inv.exclusion_reason || '')}</span>`;
+  else if (inv.proposal === 'da escludere' && inv.proposed_reason)
+    html += ` <button class="ctrl text-[11px] ml-2 text-rose-300" onclick="proposeGtExclusion()">`
+         + `⊘ Proponi esclusione: GT non recuperabile</button>`;
+  html += `</div>`;
+  el.insertAdjacentHTML('beforeend', html);
+}
+
+function proposeGtExclusion() {
+  if (!sessionInv || !sessionId) return;
+  const reason = sessionInv.proposed_reason;
+  const out = sessionInv.current_outcome ? Object.entries(sessionInv.current_outcome).map(([k, v]) => `${k} ${v}`).join(', ') : 'nessun evento';
+  if (!confirm(`Escludere questa sessione dal calcolo quantitativo?\n\nMotivo registrato:\n${reason}\n\n`
+             + `Esito che la sessione produce oggi: ${out}.\n`
+             + `Il criterio è lo stesso per tutte le sessioni multi-soggetto, di entrambi i profili.`)) return;
+  if (typeof excludeCurrentSession === 'function') excludeCurrentSession(sessionId, reason);
+  setTimeout(loadSession, 400);
 }
 
 function buildTracks() {
@@ -489,16 +536,39 @@ function assignTruth(personId) {
     return;
   }
   const truth = personId == null ? { non_mate: true } : { true_person_id: Number(personId) };
-  seg.idxs.forEach(i => detections[i].truth = truth);
   const labels = seg.idxs.map(i => { const d = detections[i]; return { camera_id: d.camera_id, frame_index: d.frame_index, face_id: d.face_id, track_id: d.track_id ?? null, ...truth }; });
+  // Verità a terra dichiarata a monte (contesto della corsa o mappa posizionale), per detection:
+  // se la nuova etichetta la contraddice è una CORREZIONE a posteriori e serve un motivo, che
+  // finisce nello stato di revisione e nell'export.
+  const declaredOf = d => d.non_mate === true ? { non_mate: true }
+                        : d.true_person_id != null ? { true_person_id: Number(d.true_person_id) } : null;
+  const same = (a, b) => !!a && !!b && (a.non_mate || b.non_mate ? !!a.non_mate && !!b.non_mate
+                                                                 : a.true_person_id === b.true_person_id);
+  const contradicts = seg.idxs.some(i => { const dt = declaredOf(detections[i]); return dt && !same(dt, truth); });
+  let reason = null;
+  if (contradicts) {
+    const kind = sessionInv && sessionInv.gt_mode && sessionInv.gt_mode.startsWith('run')
+      ? 'GT del soggetto dichiarato applicata a tutti i volti del fotogramma'
+      : 'soggetti dichiarati a monte non corrispondenti alla scena';
+    reason = prompt('Questa etichetta CORREGGE la verità a terra dichiarata a monte.\n'
+                  + 'Verrà registrata come correzione a posteriori, con il valore originale.\n\nMotivo:', kind);
+    if (reason == null || !reason.trim()) return;   // niente motivo, niente correzione
+  }
   // Dentro una campagna le etichette vanno nello store di revisione (accanto a review_state.json):
-  // la copia dell'esperimento non va scritta. Fuori da una campagna resta il labels.jsonl storico.
+  // la copia dell'esperimento non va scritta. Fuori da una campagna resta il labels.jsonl storico
+  // (rifiutato dal server in modalità archivio).
   const url = useReviewStore ? `/api/validation/${encodeURIComponent(sessionId)}/review-labels`
                              : `/api/validation/${encodeURIComponent(sessionId)}/labels`;
-  fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ labels }) })
-    .then(r => { if (!r.ok) throw new Error(); })
+  fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+               body: JSON.stringify({ labels, reason }) })
+    .then(r => r.json().then(j => ({ ok: r.ok, j })))
+    .then(({ ok, j }) => {
+      if (!ok) { alert(j.error || 'Errore salvataggio.'); return; }
+      // Il pannello mostra l'etichetta solo dopo che il server l'ha salvata davvero.
+      seg.idxs.forEach(i => detections[i].truth = truth);
+      renderEventBar(); renderTimeline(); gotoEvent(1);
+    })
     .catch(() => alert('Errore salvataggio.'));
-  renderEventBar(); renderTimeline(); gotoEvent(1);
 }
 
 // ── Timeline ───────────────────────────────────────────────────────────────────

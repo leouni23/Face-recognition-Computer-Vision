@@ -206,7 +206,9 @@ def _save_state(folder: str, state: dict) -> dict:
 def update_sessions(folder: str, session_ids: List[str], **fields) -> dict:
     """Merge `fields` into the review state of each session id (batch-friendly). Only the given
     keys change: exclusions and verdicts recorded earlier are preserved."""
-    allowed = ("excluded", "reason", "reviewed", "verdict", "notes")
+    # gt_correction: the declared ground truth was wrong upstream and has been reassigned during
+    # review — recorded here (motive, error type, how many labels) so the export states it openly.
+    allowed = ("excluded", "reason", "reviewed", "verdict", "notes", "gt_correction")
     patch = {k: v for k, v in fields.items() if k in allowed and v is not None}
     with _state_lock:
         state = load_state(folder)

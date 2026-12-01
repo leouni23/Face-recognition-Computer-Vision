@@ -1191,6 +1191,86 @@ pubblicate. Impatto misurato togliendole dall'aggregato: FNIR standard 0.3846 �
 affidabile (soggetti in movimento, frammentazione), quindi la strada coerente è **escluderle dal
 calcolo quantitativo** registrandone il motivo — decisione dell'operatore, non automatica.
 
+
+#### Correzioni a posteriori della verità a terra
+
+Un'etichetta assegnata in revisione è di tre tipi, registrati per ciascuna detection in
+`review_labels.json`: **assegnazione** (prima non c'era GT), **conferma** (coincide con quella
+dichiarata), **correzione** (contraddice la GT dichiarata a monte). Una correzione conserva il
+**valore originale** e il **motivo**, e il server la rifiuta se il motivo manca. Lo stato di
+revisione registra per la sessione un campo `gt_correction` (motivo, tipo d'errore, numero di
+etichette corrette), che finisce nell'export insieme al resto di `review_state.json`.
+
+Il pannello riconosce da solo il caso: se l'identità scelta contraddice la GT del record chiede il
+motivo prima di salvare, e mostra l'etichetta solo dopo che il server l'ha registrata. L'endpoint
+storico `/api/validation/<sid>/labels`, che scrive `labels.jsonl` dentro la sessione, ora risponde
+**409 in modalità archivio**: le sessioni dei gruppi senza `campaign.json` ci ricadevano e potevano
+scrivere nella copia dell'esperimento.
+
+#### Gemelli: la soglia può separarli? (`core/twin_analysis.py`)
+
+Per ogni identità iscritta X che collide in una sessione di gruppo si confrontano tre distribuzioni
+della distanza dal template di X: il **genuino** (la traccia che è X), l'**impostore** (la traccia
+che non è X ma ha X come best-match) e il **riferimento**, cioè gli **attraversamenti singoli** di X
+nello stesso profilo, dove la verità a terra è certa. Nel riferimento entrano solo sessioni con un
+solo soggetto dichiarato e solo fotogrammi con un solo volto: dove la GT è stampata su più volti non
+si sa quale sia X. Il prezzo di ogni soglia si misura sugli attraversamenti, per fotogramma e
+**per evento** (maggioranza, come le metriche). Alla soglia operativa il conteggio coincide con la
+metrica ufficiale (5/12 standard, 2/12 optimized).
+
+| profilo | iscritto nel gruppo (med) | gemello (med, min) | iscritto che attraversa (med) | eventi corretti a 0.50 | con il gemello sempre respinto |
+| --- | --- | --- | --- | --- | --- |
+| standard | 0.208 | 0.468, 0.411 | **0.530** | 5/12 | **0/12** (soglia 0.411) |
+| optimized | 0.272 | 0.507, 0.470 | **0.602** | 2/12 | 2/12 (soglia 0.470) |
+
+**Lettura.** Dentro la sessione di gruppo i due gemelli sono separabili: una soglia a 0.41 respinge
+sempre il non iscritto e accetta ancora il 97% dei fotogrammi dell'iscritto. Nel sistema non lo
+sono: **il gemello fermo e frontale è più vicino al template di quanto lo sia l'iscritto stesso
+mentre cammina**. Con `buffalo_l` respingere il gemello azzera gli attraversamenti riconosciuti
+dell'iscritto, da 5/12 a 0/12. Con `buffalo_s` non costa eventi solo perché l'iscritto è già
+riconosciuto in appena 2 attraversamenti su 12. Non è un problema di taratura: le distribuzioni si
+sovrappongono **fra condizioni**. La conclusione regge anche scambiando i gemelli: il non iscritto
+avrebbe allora distanza minima 0.17-0.23 e respingerlo richiederebbe una soglia ancora più bassa.
+
+Finché le tracce dei gemelli non sono etichettate in revisione l'analisi usa un'ipotesi
+provvisoria (la traccia più vicina al template è l'iscritto) e lo dichiara nell'export; con le
+etichette usa quelle.
+
+#### Regola di esclusione, applicata identica a tutte
+
+Nessuna sessione si esclude per l'esito del modello. **Ambito**: le sessioni con almeno due soggetti
+dichiarati a monte — definito dal protocollo, non da quello che il modello ha fatto. **Criterio**:
+copertura delle tracce sane inferiore all'80% dei record, oppure nessun rilevamento: senza tracce
+affidabili la verità a terra per volto non è ricostruibile, e assegnarla sarebbe inventarla. Le
+coperture osservate sono 2%, 13%, 69% da una parte e 97%, 99%, 99% dall'altra: qualunque soglia fra
+70% e 96% dà la stessa classificazione.
+
+| sessione (profilo) | copertura | criterio | esito attuale | proposta |
+| --- | --- | --- | --- | --- |
+| gruppo-laterale (standard) | 2% | soddisfatto | 1 corretto, 2 mancati, 1 non-mate corretto | escludere |
+| gruppo-laterale (optimized) | 13% | soddisfatto | 1 mancato | escludere |
+| prova di gruppo (standard) | 69% | soddisfatto | nessun evento | già esclusa |
+| gruppo-laterale vuota (optimized) | — | nessun rilevamento | nessun evento | già esclusa |
+| gruppo-frontale (standard) | 99% | non soddisfatto | nessun evento | etichettabile |
+| gruppo-frontale (optimized) | 97% | non soddisfatto | nessun evento | etichettabile |
+| gruppo-frontale, soggetti dichiarati incompleti (optimized) | 99% | non soddisfatto | nessun evento | da correggere |
+
+Il criterio colpisce una sessione laterale per profilo. Togliendo le due laterali: FNIR standard
+0.3846 → 0.3611, optimized 0.5676 → 0.5556; EER 0.1445 → 0.1389 e 0.1644 → 0.1528. Il FPIR non
+cambia e resta sostenuto dagli **attraversamenti singoli** dei non iscritti. L'export riporta la
+regola, la tabella e l'esito che ogni sessione avrebbe avuto (`group_inventory.json`, sezione nel
+`REPORT.md`). **L'esclusione resta un'azione dell'operatore**: il pannello la propone con motivo
+precompilato e chiede conferma.
+
+#### Volto di sfondo negli attraversamenti singoli
+
+Sei attraversamenti singoli consecutivi dello stesso iscritto (profilo optimized) hanno un secondo
+volto fisso sullo sfondo — alto circa 33 px, sempre "Sconosciuto" a distanza 0.90-0.99 — che
+eredita la GT del soggetto, come ogni volto di una sessione `crossing`. Ricalcolati togliendo quel
+volto, **il verdetto non cambia in nessuno dei sei**. Il difetto è reale ma non incide a livello di
+evento: resta documentato, nessuna sessione viene esclusa. Le sessioni a soggetto singolo sono fuori
+dall'ambito della regola qui sopra.
+
 ---
 
 ## 12. Bot Telegram
