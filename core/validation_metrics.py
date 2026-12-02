@@ -107,16 +107,24 @@ def _build_events(labelled: List[dict]) -> List[dict]:
     An event = a contiguous run (small frame gaps tolerated) of detections on one camera
     sharing the same ground-truth identity. Grouping by (camera, true identity) first
     handles multiple simultaneous subjects without a real tracker.
+
+    That works for enrolled subjects — one identity is one person — but every non-mate shares the
+    same key, so two non-enrolled people in the same scene would collapse into ONE search and a
+    false positive on one could be averaged away by the other. When the review has reconstructed
+    the person-tracks (`_track`, set from the review labels), non-mates are therefore split per
+    person. Without `_track` — every session recorded with one subject at a time — the key is the
+    same as before and the result is identical.
     Each detection in `labelled` must carry: camera_id, frame_index, _is_mate, _true_id,
     raw_cosine_distance, best_match_person_id, candidates.
     """
-    groups: Dict[Tuple[str, object], List[dict]] = defaultdict(list)
+    groups: Dict[Tuple[str, object, object], List[dict]] = defaultdict(list)
     for d in labelled:
         tkey = d["_true_id"] if d["_is_mate"] else "non_mate"
-        groups[(str(d["camera_id"]), tkey)].append(d)
+        person = d.get("_track") if not d["_is_mate"] else None
+        groups[(str(d["camera_id"]), tkey, person)].append(d)
 
     events: List[dict] = []
-    for (cam, tkey), dets in groups.items():
+    for (cam, tkey, _person), dets in groups.items():
         dets.sort(key=lambda r: (int(r["frame_index"]), int(r["face_id"])))
         run: List[dict] = [dets[0]]
         for d in dets[1:]:
@@ -380,11 +388,17 @@ def compute_session_metrics(session_dir: Path, extra_labels: Optional[List[dict]
     never writes into the experiment tree). With None — the default — nothing changes at all."""
     detections = _read_jsonl(session_dir / "detections.jsonl")
     labels: Dict[Tuple, Tuple[bool, Optional[int]]] = {}
+    tracks: Dict[Tuple, object] = {}
     for r in list(_read_jsonl(session_dir / "labels.jsonl")) + list(extra_labels or []):
         truth = _truth(r)
         if truth is not None:
             labels[_key(r)] = truth  # last write wins (re-labelling)
+            if r.get("track_id") is not None:
+                tracks[_key(r)] = r["track_id"]   # reconstructed person-track (review labels only)
     _attach_truth(detections, labels)
+    for det in detections:
+        if _key(det) in tracks:
+            det["_track"] = tracks[_key(det)]
 
     threshold = _session_threshold(session_dir)
     result = _metrics_from(detections, threshold)

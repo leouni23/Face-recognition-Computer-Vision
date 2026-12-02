@@ -142,7 +142,13 @@ def _pair_for(session_dir: Path, folder: str, sid: str, pid: int,
     impostor = [t for t in sound if labelled_truth(t) not in (None, str(pid)) and best_is(t, pid)]
     if genuine and impostor:
         mode = "etichette di revisione"
-        g, imp = max(genuine, key=lambda t: t["n"]), max(impostor, key=lambda t: t["n"])
+        # Several non-mates may have X as best match (a stranger at 0.93 does too): the impostor
+        # that matters is the CLOSEST one to X's template, not the longest track.
+        def med_to(t):
+            vals = [x for x in (_dist_to(d, pid) for d in frames(t)) if x is not None]
+            return _quantile(vals, 0.5) if vals else 9.0
+        g = max(genuine, key=lambda t: t["n"])
+        imp = min(impostor, key=med_to)
     else:
         # Provisional: the two sound tracks most often matched to pid; the closer one is pid.
         ranked = sorted(sound, key=lambda t: -sum(1 for d in frames(t)

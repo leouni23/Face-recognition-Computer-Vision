@@ -1312,6 +1312,51 @@ I controlli **segnalano e bloccano gli errori, ma non assegnano mai un'identità
   ciascuna ripresa frontale. Non vengono usate per copiare etichette, perché due gemelli possono
   scambiarsi di posto fra una ripresa e l'altra, e una delle riprese ha già una disposizione diversa.
 
+#### Un evento per persona anche fra i non iscritti
+
+Gli eventi si costruiscono per (camera, identità vera): per gli iscritti funziona, perché
+un'identità è una persona, ma **tutti i non iscritti condividono la stessa chiave**. Due non
+iscritti presenti insieme nella stessa scena — nella frontale di gruppo, il gemello e lo
+sconosciuto — diventavano **una sola ricerca**. Nel profilo standard il gemello, accettato come
+l'iscritto nel 95% dei fotogrammi, sommato allo sconosciuto mai accettato scendeva al 48%, e il
+falso positivo spariva nella maggioranza. È una violazione dell'unità di analisi: un evento deve
+essere una persona.
+
+La correzione è minima. Quando la revisione ha ricostruito le tracce, la traccia arriva alle
+metriche insieme all'etichetta, e i non iscritti si separano per persona. Senza traccia — cioè in
+tutte le sessioni registrate con un soggetto alla volta — la chiave resta quella di prima. La
+maggioranza non cambia. Verificato confrontando, sessione per sessione, il codice precedente con
+quello nuovo a parità di etichette: **144 sessioni su 146 identiche al bit**, cambiano solo le due
+frontali di gruppo.
+
+#### Esito finale della revisione (campagna "Esperimento Finale")
+
+Etichettatura delle due frontali di gruppo completata: 5 tracce valide su 5 per sessione, 2.227
+detection, nessun conflitto di unicità. In entrambe le riprese il gemello iscritto (S1) sta nella
+stessa posizione e il non iscritto in quella accanto: le due riprese sono coerenti fra loro e con
+l'ipotesi per distanza usata finché le etichette mancavano.
+
+Esclusioni applicate dall'operatore: le due laterali di gruppo per la regola (GT non recuperabile);
+la frontale di gruppo con i soggetti dichiarati incompleti come **ripresa scartata**, perché è stata
+rifatta e tenerla darebbe due frontali di gruppo al profilo optimized contro una allo standard. In
+totale 146 sessioni incluse, 10 escluse.
+
+| profilo | eventi mate / non-mate | FPIR | FNIR | EER | Rank-1 |
+| --- | --- | --- | --- | --- | --- |
+| standard | 39 / 38 | **2.63%** (1/38) | 33.33% (13/39) | 15.59% | 100% |
+| optimized | 39 / 38 | 0.00% (0/38) | 51.28% (20/39) | 15.59% | 100% |
+
+Rispetto all'export precedente alla revisione dei gruppi: FNIR −5.1 punti (standard) e −5.5
+(optimized), perché le laterali con la GT stampata su tutti i volti non contano più gli altri volti
+come ricerche fallite dell'iscritto. L'unico falso positivo della campagna è **il gemello**,
+nella posa statica di gruppo con `buffalo_l`. Negli attraversamenti singoli il FPIR è 0/36 in
+entrambi i profili. Con `buffalo_s` il gemello è accettato solo nel 33% dei fotogrammi e l'evento
+resta corretto.
+
+L'EER coincide nei due profili per la granularità di 77 eventi: in entrambi il punto d'incrocio
+cade a 6/38 falsi accettati e 6/39 mancati, ma a soglie diverse (0.583 e 0.623). Non è un artefatto
+del calcolo, ma ricorda che con questa numerosità l'EER si muove a passi di circa 2.6 punti.
+
 #### Volto di sfondo negli attraversamenti singoli
 
 Sei attraversamenti singoli consecutivi dello stesso iscritto (profilo optimized) hanno un secondo

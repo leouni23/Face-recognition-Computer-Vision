@@ -338,6 +338,8 @@ def label_rows(folder: str, session_id: str, root: Optional[Path] = None) -> Lis
         except ValueError:
             continue
         row = {"camera_id": camera_id, "frame_index": int(frame_index), "face_id": int(face_id)}
+        if truth.get("track_id") is not None:
+            row["track_id"] = int(truth["track_id"])   # lets the metrics keep one event per person
         if truth.get("non_mate") is True:
             row["non_mate"] = True
         elif truth.get("true_person_id") is not None:
