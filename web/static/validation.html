@@ -378,6 +378,8 @@
                tracce ricostruite per sovrapposizione. Visibile sempre, così la provenienza
                dell'etichetta non è mai implicita. -->
           <div id="track-badge" class="hidden"></div>
+          <!-- Conferma di ogni salvataggio (e avvisi): dentro lo stage, visibile anche a schermo intero -->
+          <div id="review-toast" class="hidden rounded-xl px-3 py-2 text-xs font-medium"></div>
           <!-- Verità a terra dichiarata: il nome sessione LA contiene (soggetti+preset+profilo+prova) -->
           <div id="gt-panel" class="bg-gray-950 rounded-xl p-3 text-xs space-y-1 border border-gray-800">
             <div class="font-mono text-emerald-300 break-all" id="gt-session-name">—</div>
@@ -439,6 +441,9 @@
         </div>
 
         <div class="space-y-2">
+          <!-- Tracce da etichettare: solo le tracce sane, una riga per persona, con il volto.
+               I frammenti ambigui non compaiono: non vanno etichettati. -->
+          <div id="track-table" class="hidden bg-gray-900 rounded-2xl p-2 space-y-1"></div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <span class="text-gray-500">Timeline eventi:</span>
             <select id="filter-status" onchange="renderTimeline()" class="bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 focus:outline-none">

@@ -1262,6 +1262,56 @@ regola, la tabella e l'esito che ogni sessione avrebbe avuto (`group_inventory.j
 `REPORT.md`). **L'esclusione resta un'azione dell'operatore**: il pannello la propone con motivo
 precompilato e chiede conferma.
 
+#### Perché le tracce delle sessioni laterali non si ricostruiscono
+
+Il sistema elabora **1.5-3 fotogrammi al secondo** (standard 1.5, optimized 2.7-3.1). Fra due
+fotogrammi elaborati una persona che cammina si sposta più della larghezza del proprio volto,
+quindi l'associazione per sovrapposizione non la aggancia e la spezza in centinaia di frammenti:
+752 tracce di cui 723 ambigue in una laterale, 648 di cui 644 nell'altra. Il pannello li rifiuta
+invece di inventarli. Nelle frontali le persone stanno ferme e la frequenza bassa non conta: 97-99%
+dei record in tracce sane. Un tracker offline con previsione del moto non risolverebbe: a quella
+frequenza, con un gruppo che cammina compatto, finirebbe per inventare le associazioni.
+
+Anche la GT delle laterali non è recuperabile: è la selezione del soggetto fatta dall'operatore
+durante la corsa, non una verità per volto. In una delle due vale lo stesso soggetto per l'intera
+sessione, 325 fotogrammi con in media 3.1 volti l'uno.
+
+#### Etichettare per traccia: tre difetti del pannello corretti
+
+1. **L'evento corrente si deduceva dal fotogramma.** Con un gruppo in scena tutte le tracce
+   iniziano allo stesso frame, quindi cliccare una riga qualsiasi selezionava sempre la stessa
+   traccia, e "evento successivo" saltava le altre perché cercava il primo evento che inizia
+   *dopo*. In una frontale di gruppo si poteva etichettare una persona su cinque. Ora la selezione
+   è esplicita e la navigazione procede per posizione nella lista.
+2. **I tasti 0-9 sparivano in silenzio** quando il focus era su un menu a tendina (camera,
+   velocità, filtro), che in più cambiava opzione. Ora i menu rilasciano il focus dopo la scelta e
+   un numero premuto su un menu va comunque all'etichettatura.
+3. **Il salvataggio confermava solo gli errori.** Ora ogni salvataggio mostra *"✓ T3 → Non-mate ·
+   151 detection salvate"*, il badge conta le tracce sane etichettate e il server scrive ogni
+   salvataggio nel log.
+
+L'identità si assegna alla **traccia intera**, non al singolo evento. La tabella **"Tracce da
+etichettare"** mostra solo le tracce sane, da sinistra a destra, con una miniatura testa e spalle
+ritagliata al volo dal fotogramma centrale; nessuna immagine viene salvata. Le miniature vengono dal
+video registrato, quindi riquadri e nomi del sistema sono impressi.
+
+#### Controlli automatici sulla verità a terra
+
+I controlli **segnalano e bloccano gli errori, ma non assegnano mai un'identità**.
+
+- **Unicità per fotogramma**, bloccante nel pannello e nel server (409): una persona iscritta non
+  può essere la verità a terra di due volti dello stesso fotogramma. È lo stesso vincolo che manca
+  al riconoscimento, applicato almeno alla GT. Conta solo ciò che è etichettato in revisione: la GT
+  dichiarata delle sessioni `crossing`, stampata su tutti i volti, è il problema che la regola di
+  esclusione gestisce.
+- **Persone in scena e soggetti dichiarati**: le tracce sane presenti per almeno il 10% della
+  sessione, confrontate con i soggetti dichiarati.
+- **Completezza**: le tracce sane senza etichetta compaiono nell'inventario e nel `REPORT.md`, così
+  un'etichettatura a metà non passa inosservata.
+- **Posizioni fra riprese, solo come informazione**: il report elenca dove stanno le persone in
+  ciascuna ripresa frontale. Non vengono usate per copiare etichette, perché due gemelli possono
+  scambiarsi di posto fra una ripresa e l'altra, e una delle riprese ha già una disposizione diversa.
+
 #### Volto di sfondo negli attraversamenti singoli
 
 Sei attraversamenti singoli consecutivi dello stesso iscritto (profilo optimized) hanno un secondo

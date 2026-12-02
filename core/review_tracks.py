@@ -348,6 +348,59 @@ def label_rows(folder: str, session_id: str, root: Optional[Path] = None) -> Lis
     return rows
 
 
+def uniqueness_conflicts(folder: str, session_id: str, new_rows: Optional[List[dict]] = None,
+                         root: Optional[Path] = None) -> List[dict]:
+    """Frames where the same enrolled identity is the GROUND TRUTH of two different faces.
+
+    One person cannot be in two places of the same frame: the constraint the recogniser lacks has
+    to hold at least for the ground truth. Checked over the review labels, with `new_rows` (not yet
+    saved) applied on top. Non-mate is not an identity, so it never conflicts. The GT declared at
+    recording time is left out on purpose: in a "crossing" session it is stamped on every face, and
+    that is the problem the exclusion rule handles, not a labelling mistake to block here.
+    """
+    truth: Dict[str, Tuple[Optional[int], Optional[int]]] = {}   # key → (person_id, track_id)
+    for key, lab in session_labels(folder, session_id, root).items():
+        truth[key] = (lab.get("true_person_id"), lab.get("track_id"))
+    for r in new_rows or []:
+        pid = None if r.get("non_mate") else r.get("true_person_id")
+        truth[det_key(r["camera_id"], r["frame_index"], r["face_id"])] = (
+            int(pid) if pid is not None else None, r.get("track_id"))
+    by_frame: Dict[Tuple[str, int, int], List[Tuple[int, Optional[int]]]] = {}
+    for key, (pid, tid) in truth.items():
+        if pid is None:
+            continue
+        camera_id, frame_index, face_id = key.rsplit("|", 2)
+        by_frame.setdefault((camera_id, int(frame_index), int(pid)), []).append((int(face_id), tid))
+    groups: Dict[Tuple[int, Tuple], List[int]] = {}
+    for (camera_id, frame_index, pid), faces in by_frame.items():
+        if len({f for f, _ in faces}) >= 2:
+            tracks = tuple(sorted({t for _, t in faces if t is not None}))
+            groups.setdefault((pid, tracks), []).append(frame_index)
+    out = []
+    for (pid, tracks), frames in sorted(groups.items()):
+        frames.sort()
+        out.append({"person_id": pid, "track_ids": list(tracks), "n_frames": len(frames),
+                    "first_frame": frames[0], "last_frame": frames[-1]})
+    return out
+
+
+def labelling_progress(folder: str, session_id: str, root: Optional[Path] = None) -> dict:
+    """Sound tracks with / without a review label (majority of their detections)."""
+    entry = session_tracks(folder, session_id, root)
+    if not entry:
+        return {"tracks_built": False, "sound": 0, "labelled": 0, "unlabelled": []}
+    labels = session_labels(folder, session_id, root)
+    sound = [t for t in entry.get("tracks") or [] if not t.get("ambiguous")]
+    labelled, missing = 0, []
+    for t in sound:
+        hit = sum(1 for f, i in t.get("dets") or [] if det_key(t["camera_id"], f, i) in labels)
+        if hit * 2 > len(t.get("dets") or []):
+            labelled += 1
+        else:
+            missing.append(t["track_id"])
+    return {"tracks_built": True, "sound": len(sound), "labelled": labelled, "unlabelled": missing}
+
+
 def campaign_of(session_dir: Path) -> Optional[str]:
     """The campaign folder a session directory belongs to (its parent, when that is a campaign)."""
     parent = session_dir.parent
@@ -420,6 +473,10 @@ def session_inventory(session_dir: Path, folder: str, state: dict,
     coll = session_collisions(session_dir) if dets else {}
     st = (state.get("sessions") or {}).get(sid) or {}
     review = session_labels(folder, sid, root)
+    n_frames_all = len({int(d["frame_index"]) for d in dets}) or 1
+    # People actually in scene = sound tracks present for at least 10% of the session.
+    scene = [t for t in sound if t["n"] >= 0.1 * n_frames_all]
+    in_scene = len(scene)
     counts = None
     if dets:
         counts = compute_session_metrics(session_dir,
@@ -430,9 +487,6 @@ def session_inventory(session_dir: Path, folder: str, state: dict,
         criterion, proposal = "soddisfatto", "da escludere"
     else:
         criterion = "non soddisfatto"
-        n_frames = len({int(d["frame_index"]) for d in dets}) or 1
-        # People actually in scene = sound tracks present for at least 10% of the session.
-        in_scene = sum(1 for t in sound if t["n"] >= 0.1 * n_frames)
         if _gt_mode(meta, dets).startswith("run"):
             proposal = "da correggere"       # declared GT stamped on every face of the frame
         elif in_scene > len(subjects):
@@ -459,6 +513,13 @@ def session_inventory(session_dir: Path, folder: str, state: dict,
         "collisions_latent": coll.get("n_frames_latent_collision", 0),
         "excluded": bool(st.get("excluded")), "exclusion_reason": st.get("reason"),
         "gt_correction": st.get("gt_correction"),
+        "declared_n": len(subjects),
+        "in_scene": in_scene,
+        # Seat positions (median x-centre of each person in scene, left → right). Shown to compare
+        # recordings, NEVER used to copy labels across them: twins can swap places between takes.
+        "positions": sorted(int((t["x_min"] + t["x_max"]) / 2) for t in scene),
+        "progress": labelling_progress(folder, sid, root),
+        "conflicts": uniqueness_conflicts(folder, sid, root=root),
         "criterion": criterion,
         "proposal": proposal,
         "proposed_reason": (EXCLUSION_REASON.format(coverage, MIN_COVERAGE)

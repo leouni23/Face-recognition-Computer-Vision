@@ -1098,16 +1098,18 @@ def validation_detections(session_id: str):
         rk = "{}|{}|{}".format(k[0], k[1], k[2])
         if tmap:
             det["track_id"] = tmap.get(rk)
+        # truth_source tells the panel WHERE the ground truth comes from: only "review" counts as
+        # labelled by the operator (progress, uniqueness), "declared" is what the run stamped.
         if review_labels.get(rk):                    # review label wins: it is the latest word
-            det["truth"] = review_labels[rk]
+            det["truth"], det["truth_source"] = review_labels[rk], "review"
         elif k in labels:                            # then a manual labels.jsonl entry
-            det["truth"] = labels[k]
+            det["truth"], det["truth_source"] = labels[k], "labels"
         elif det.get("non_mate") is True:            # else automatic GT from the run context
-            det["truth"] = {"non_mate": True}
+            det["truth"], det["truth_source"] = {"non_mate": True}, "declared"
         elif det.get("true_person_id") is not None:
-            det["truth"] = {"true_person_id": int(det["true_person_id"])}
+            det["truth"], det["truth_source"] = {"true_person_id": int(det["true_person_id"])}, "declared"
         else:
-            det["truth"] = None
+            det["truth"], det["truth_source"] = None, None
     return jsonify(dets)
 
 
@@ -1261,7 +1263,22 @@ def validation_review_labels(session_id: str):
         return jsonify({"error": "Questa etichetta contraddice la verità a terra dichiarata a monte: "
                                  "è una correzione a posteriori e richiede un motivo.",
                         "needs_reason": True}), 400
+    # Uniqueness of the GROUND TRUTH: one enrolled person cannot be two faces of the same frame.
+    from core.review_tracks import uniqueness_conflicts
+    conflicts = uniqueness_conflicts(folder, session_id, new_rows=rows, root=root)
+    if conflicts:
+        logger.warning("[Review] Etichetta rifiutata per unicità: {} {}".format(session_id, conflicts))
+        return jsonify({"error": "La stessa identità sarebbe la verità a terra di due volti nello "
+                                 "stesso fotogramma: una persona non può stare in due posti.",
+                        "conflicts": conflicts}), 409
     out = save_labels(folder, session_id, rows, declared=declared, reason=reason, root=root)
+    tids = sorted({r["track_id"] for r in rows if r.get("track_id") is not None})
+    logger.info("[Review] Etichette salvate: {} traccia {} → {} ({} detection: {} assegnazioni, "
+                "{} conferme, {} correzioni)".format(
+                    session_id, tids or "-",
+                    "non-mate" if rows and rows[0].get("non_mate") else
+                    "pid {}".format(rows[0].get("true_person_id") if rows else "?"),
+                    out["saved"], out["assignments"], out["confirmations"], out["corrections"]))
     if out["corrections"]:
         from datetime import datetime as _dt
         from core.review import load_state, update_sessions

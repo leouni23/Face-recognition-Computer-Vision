@@ -217,15 +217,41 @@ def _report_md(ctx: dict) -> str:
                   "verità a terra per volto è misurabile, ed è valutato su **tutte** le sessioni "
                   "dell'ambito, di entrambi i profili. La colonna *esito attuale* riporta ciò che la "
                   "sessione produce oggi, così è visibile cosa si perde escludendola.", "",
-                  "| Sessione | Profilo | Copertura tracce sane | Criterio | Proposta | Esclusa ora | Esito attuale |",
-                  "| --- | --- | --- | --- | --- | --- | --- |"]
+                  "| Sessione | Profilo | Copertura tracce sane | In scena / dichiarati | Tracce sane etichettate | Criterio | Proposta | Esclusa ora | Esito attuale |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
         for r in inv["sessions"]:
             outcome = r.get("current_outcome")
-            lines.append("| {} | {} | {:.0%} | {} | {} | {} | {} |".format(
-                r["session_id"], r.get("profile"), r.get("coverage") or 0.0, r["criterion"],
-                r["proposal"], "sì" if r["excluded"] else "no",
+            prog = r.get("progress") or {}
+            lines.append("| {} | {} | {:.0%} | {} / {}{} | {} | {} | {} | {} | {} |".format(
+                r["session_id"], r.get("profile"), r.get("coverage") or 0.0,
+                r.get("in_scene"), r.get("declared_n"),
+                "" if r.get("in_scene") == r.get("declared_n") else " ⚠",
+                "{}/{}".format(prog.get("labelled"), prog.get("sound")) if prog.get("tracks_built")
+                else "tracce non costruite",
+                r["criterion"], r["proposal"], "sì" if r["excluded"] else "no",
                 ", ".join("{} {}".format(k, v) for k, v in sorted(outcome.items())) if outcome
                 else "nessun evento"))
+        incomplete = [r for r in inv["sessions"] if not r["excluded"] and r["proposal"] != "da escludere"
+                      and (r.get("progress") or {}).get("labelled", 0) < (r.get("progress") or {}).get("sound", 0)]
+        if incomplete:
+            lines += ["", "**Etichettatura incompleta**: " + ", ".join(
+                "`{}` ({} tracce sane senza etichetta)".format(
+                    r["session_id"], len((r.get("progress") or {}).get("unlabelled") or []))
+                for r in incomplete) + ". Finché manca, quelle tracce non entrano nelle metriche."]
+        clashes = [(r["session_id"], c) for r in inv["sessions"] for c in r.get("conflicts") or []]
+        if clashes:
+            lines += ["", "**Conflitti di unicità nella verità a terra** (stessa identità su due volti "
+                      "dello stesso fotogramma): " + "; ".join(
+                          "`{}` persona {} tracce {} su {} frame".format(sid, c["person_id"], c["track_ids"],
+                                                                         c["n_frames"]) for sid, c in clashes)]
+        statics = [r for r in inv["sessions"] if r.get("positions") and r["criterion"] == "non soddisfatto"]
+        if statics:
+            lines += ["", "Posizioni delle persone in scena (centro del volto in px, da sinistra), "
+                      "solo per confronto fra riprese: **non** usate per copiare etichette, perché due "
+                      "gemelli possono scambiarsi di posto.", "",
+                      "| Sessione | Posizioni |", "| --- | --- |"]
+            lines += ["| {} | {} |".format(r["session_id"], ", ".join(str(x) for x in r["positions"]))
+                      for r in statics]
         pending = [r["session_id"] for r in inv["sessions"]
                    if r["proposal"] == "da escludere" and not r["excluded"]]
         if pending:

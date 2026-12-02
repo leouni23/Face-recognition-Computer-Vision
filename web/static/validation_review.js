@@ -6,6 +6,9 @@
 let sessionId = null, gallery = [], threshold = null;
 let detections = [], cameras = [], curCam = null, segments = [];
 let curIndex = 0, maxIndex = 0, t0ms = null;
+// Evento scelto ESPLICITAMENTE (clic su una riga o sulla tabella tracce). Con un gruppo in scena
+// più tracce coprono lo stesso frame: dedurre l'evento dal frame sceglierebbe sempre la stessa.
+let selectedSeg = null, declaredN = 0;
 let playTimer = null, detChart = null, cmcChart = null;
 let noVideo = false;   // session recorded no footage → hide the frame player, review via timeline only
 // Tracce ricostruite lato revisione (vuote finché non vengono costruite): servono solo alle
@@ -48,6 +51,7 @@ function loadSession() {
     sessionInv = inv && inv.in_scope ? inv : null;
     gallery = manifest.enrolled || [];
     useReviewStore = !!manifest.campaign_id;
+    declaredN = (manifest.subjects_full || []).length;
     tracksInfo = tracks && tracks.built ? tracks : null;
     ambiguousTracks = {};
     (tracksInfo ? tracksInfo.tracks : []).forEach(t => {
@@ -67,6 +71,7 @@ function loadSession() {
     document.getElementById('cam-sel').innerHTML = cameras.map(c => `<option value="${esc(c)}">camera ${esc(c)}</option>`).join('');
     switchCamera();
     renderTrackBadge();
+    renderTrackTable();
   });
 }
 
@@ -92,7 +97,10 @@ function renderTrackBadge() {
     el.className = 'rounded-xl border border-emerald-900/60 bg-emerald-950/30 p-2 text-[11px] text-emerald-300 flex flex-wrap items-center gap-2';
     el.innerHTML = `<span><b>Tracce ricostruite per sovrapposizione (IoU)</b> — ${tracksInfo.n_tracks} tracce`
       + (amb ? `, di cui <b>${amb} ambigue</b> (non etichettabili)` : '')
-      + ` · costruite il ${esc((tracksInfo.built_at || '').replace('T', ' '))}</span>`
+      + ` · costruite il ${esc((tracksInfo.built_at || '').replace('T', ' '))}`
+      + (() => { const st = soundTrackTruths(); return st.length
+          ? ` · <b class="${st.every(x => x.truth) ? 'text-emerald-200' : 'text-amber-300'}">tracce sane etichettate: ${st.filter(x => x.truth).length}/${st.length}</b>` : ''; })()
+      + `</span>`
       + `<button class="ctrl text-[11px] ml-auto" onclick="buildTracks()">↻ Ricostruisci</button>`;
   } else if (!multi) {
     // Nell'ambito della regola (≥2 soggetti dichiarati) ma senza fotogrammi multi-volto: niente
@@ -164,8 +172,10 @@ function switchCamera() {
   maxIndex = items.reduce((m, { d }) => Math.max(m, d.frame_index), 0);
   document.getElementById('frame-slider').max = maxIndex;
   segments = buildSegments(items);
+  selectedSeg = segments[0] || null;
   setFrame(segments.length ? segments[0].first : 0);
   renderTimeline();
+  renderTrackTable();
   setupVideo();   // prova il player H.264 per questa camera (fallback ai frame JPEG)
 }
 
@@ -216,6 +226,8 @@ function derivedVerdict(seg) {
   return swap >= miss ? 'swap' : 'mate_miss';
 }
 function currentSegment() {
+  if (selectedSeg && segments.includes(selectedSeg)
+      && curIndex >= selectedSeg.first && curIndex <= selectedSeg.last) return selectedSeg;
   return segments.find(s => curIndex >= s.first && curIndex <= s.last)
       || segments.filter(s => s.first <= curIndex).slice(-1)[0] || segments[0] || null;
 }
@@ -403,7 +415,9 @@ function renderFrameBlock() {
       ? '<span class="text-emerald-400 font-semibold">✅ ACCETTATO</span>'
       : '<span class="text-amber-400 font-semibold">⛔ RESPINTO</span>';
     return `<div class="text-xs text-gray-300 flex flex-wrap items-center gap-x-3 gap-y-0.5">
-      <span class="text-gray-500">volto #${d.face_id}</span>
+      ${d.track_id != null
+        ? `<span class="${selectedSeg && selectedSeg.trackId === d.track_id ? 'text-emerald-300 font-semibold' : 'text-gray-500'}">T${d.track_id}${selectedSeg && selectedSeg.trackId === d.track_id ? ' ◀ selezionata' : ''}</span>`
+        : `<span class="text-gray-500">volto #${d.face_id}</span>`}
       <span>predetto <b>${esc(d.predicted_identity || '—')}</b></span>
       <span class="tabular-nums">dist ${dist == null ? '—' : dist.toFixed(3)}</span>
       ${badge}
@@ -488,12 +502,23 @@ function verdictExclude() {
   excludeCurrentSession(sessionId, reason);
   verdictMsg('🚫 sessione esclusa: ' + reason, 'text-amber-400');
 }
+// Navigazione per POSIZIONE nella lista degli eventi, non per frame d'inizio: le tracce
+// simultanee iniziano tutte allo stesso frame e prima venivano saltate.
 function gotoEvent(dir) {
   stopPlay(); if (!segments.length) return;
-  const cur = currentSegment(); let next;
-  if (dir > 0) next = segments.find(s => s.first > (cur ? cur.first : curIndex));
-  else { const prev = segments.filter(s => s.first < (cur ? cur.first : curIndex)); next = prev.slice(-1)[0]; }
-  if (next) setFrame(next.first);
+  const cur = currentSegment();
+  const k = cur ? segments.indexOf(cur) : -1;
+  const next = segments[Math.max(0, Math.min(segments.length - 1, k + dir))];
+  if (next && next !== cur) selectSegment(segments.indexOf(next));
+}
+function selectSegment(k) {
+  const seg = segments[k]; if (!seg) return;
+  stopPlay();
+  selectedSeg = seg;
+  // Al centro della traccia: il volto è a regime e il fotogramma è rappresentativo.
+  const mid = seg.first + Math.floor((seg.last - seg.first) / 2);
+  setFrame(curIndex >= seg.first && curIndex <= seg.last ? curIndex : mid);
+  renderTimeline(); renderTrackTable();
 }
 
 // ── current-event true-identity control (manual correction / common session) ───
@@ -509,7 +534,7 @@ function renderEventBar() {
   bar.innerHTML = `
     <div class="text-[11px] text-sky-300 font-semibold">EVENTO — aggregato dell'intera traccia
       <span class="text-gray-500 font-normal">(è questo il valore che entra nelle metriche, non il singolo frame)</span></div>
-    <div class="text-[11px] text-gray-500">volto ${seg.faceId} · frame ${seg.first}–${seg.last} (${vtime(seg.first)}–${vtime(seg.last)}) · ${seg.nFrames} frame con volto${seg.preset ? ' · cond. ' + esc(seg.preset) : ''}</div>
+    <div class="text-[11px] text-gray-500">${seg.trackId != null ? `<b class="text-emerald-300">T${seg.trackId}</b>` : `volto ${seg.faceId}`} · frame ${seg.first}–${seg.last} (${vtime(seg.first)}–${vtime(seg.last)}) · ${seg.nFrames} frame con volto${seg.preset ? ' · cond. ' + esc(seg.preset) : ''}</div>
     <div class="text-xs text-gray-300">predetto <b>${esc(seg.pred)}</b> <span class="text-gray-600">(maggioranza)</span> · dist media ${seg.meanDist == null ? '—' : seg.meanDist.toFixed(3)}
       ${vm ? `· <span style="color:${vm.color}">● ${vm.label}</span>` : '· <span class="text-gray-500">senza verità</span>'}</div>
     ${breakdown ? `<div class="text-[11px] text-gray-400">breakdown: <b>${esc(breakdown)}</b> <span class="text-gray-600">← perché il verdetto è questo</span></div>` : ''}
@@ -519,24 +544,168 @@ function renderEventBar() {
       <button class="truth-btn ${t && t.non_mate ? 'ring-2 ring-sky-400' : ''}" onclick="assignTruth(null)"><span class="text-gray-500 mr-1">0</span>Non-mate</button>
     </div>`;
 }
+// ── Tabella "Tracce da etichettare" ─────────────────────────────────────────────
+// Solo le tracce sane della camera corrente, da sinistra a destra, una riga per persona, con la
+// miniatura del volto. L'identità si assegna alla TRACCIA intera.
+function soundTrackTruths() {
+  if (!tracksInfo) return [];
+  return tracksInfo.tracks
+    .filter(t => !t.ambiguous && String(t.camera_id) === String(curCam))
+    .sort((a, b) => a.x_min - b.x_min)
+    .map(t => {
+      const idxs = trackIdxs(t.track_id);
+      const votes = {};
+      idxs.forEach(i => {
+        if (detections[i].truth_source !== 'review' || !detections[i].truth) return;
+        const k = JSON.stringify(detections[i].truth); votes[k] = (votes[k] || 0) + 1;
+      });
+      const top = Object.entries(votes).sort((a, b) => b[1] - a[1])[0];
+      const truth = top && top[1] * 2 > idxs.length ? JSON.parse(top[0]) : null;
+      const ordered = idxs.slice().sort((a, b) => detections[a].frame_index - detections[b].frame_index);
+      const pred = Object.entries(t.predicted || {}).sort((a, b) => b[1] - a[1])[0];
+      return { t, idxs, truth, mid: ordered[Math.floor(ordered.length / 2)], pred };
+    });
+}
+
+const thumbCache = {};   // sessione|camera|frame → Promise<Image>; nulla viene salvato su disco
+function frameImage(frame) {
+  const k = `${sessionId}|${curCam}|${frame}`;
+  if (!thumbCache[k]) thumbCache[k] = new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => res(im); im.onerror = rej;
+    im.src = `/api/validation/${encodeURIComponent(sessionId)}/frame/${encodeURIComponent(curCam)}/${frame}`;
+  });
+  return thumbCache[k];
+}
+function drawThumb(canvas, det) {
+  if (!canvas || !det || !det.bbox) return;
+  frameImage(det.frame_index).then(im => {
+    const [top, right, bottom, left] = det.bbox;   // convenzione accertata: (top, right, bottom, left)
+    const w = right - left, h = bottom - top;
+    // Testa e spalle: i vestiti sono spesso l'indizio più netto per distinguere due gemelli.
+    const x0 = Math.max(0, left - 0.6 * w), x1 = Math.min(im.naturalWidth, right + 0.6 * w);
+    const y0 = Math.max(0, top - 0.4 * h), y1 = Math.min(im.naturalHeight, bottom + 1.3 * h);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    const sw = x1 - x0, sh = y1 - y0, sc = Math.min(canvas.width / sw, canvas.height / sh);
+    ctx.drawImage(im, x0, y0, sw, sh, (canvas.width - sw * sc) / 2, (canvas.height - sh * sc) / 2, sw * sc, sh * sc);
+  }).catch(() => {});
+}
+
+function renderTrackTable() {
+  const el = document.getElementById('track-table');
+  if (!el) return;
+  const rows = soundTrackTruths();
+  if (!rows.length) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+  const done = rows.filter(x => x.truth).length;
+  const inScene = sessionInv ? sessionInv.in_scene : rows.length;
+  const sceneOk = !declaredN || inScene === declaredN;
+  const sel = selectedSeg ? selectedSeg.trackId : null;
+  el.classList.remove('hidden');
+  el.innerHTML = `
+    <div class="flex flex-wrap items-baseline gap-x-3 text-xs px-1">
+      <span class="font-semibold text-gray-200">Tracce da etichettare</span>
+      <span class="${done === rows.length ? 'text-emerald-300' : 'text-amber-300'} font-semibold">${done}/${rows.length} etichettate</span>
+      <span class="${sceneOk ? 'text-gray-400' : 'text-amber-300'}">${inScene} persone in scena · ${declaredN} soggetti dichiarati ${sceneOk ? '✓' : '⚠ non corrispondono'}</span>
+    </div>
+    <div class="text-[10px] text-gray-500 px-1">Miniature dal video registrato: riquadri e nomi del sistema sono impressi.
+      Giudica da volto e vestiti; clicca una riga per vederla nel video. I frammenti ambigui non compaiono.</div>
+    ${rows.map(({ t, truth, pred }) => {
+      const k = segments.findIndex(sg => sg.trackId === t.track_id);
+      const btns = gallery.map((g, j) =>
+        `<button class="truth-btn ${truth && Number(truth.true_person_id) === Number(g.id) ? 'ring-2 ring-emerald-400' : ''}"
+           onclick="event.stopPropagation(); assignTrack(${t.track_id}, ${Number(g.id)})">${j < 9 ? `<span class="text-gray-500 mr-1">${j + 1}</span>` : ''}${esc(g.name)}</button>`).join('');
+      return `<div onclick="selectSegment(${k})" class="flex items-center gap-2 rounded-xl p-1.5 cursor-pointer
+                  ${sel === t.track_id ? 'bg-emerald-950/40 ring-1 ring-emerald-700' : 'hover:bg-gray-800/60'}">
+        <canvas id="thumb-T${t.track_id}" width="64" height="84" class="rounded-lg bg-black shrink-0"></canvas>
+        <div class="min-w-0 flex-1 space-y-0.5">
+          <div class="text-xs"><b class="text-emerald-300">T${t.track_id}</b>
+            <span class="text-gray-500">x ${t.x_min}–${t.x_max} · frame ${t.first_frame}–${t.last_frame} (${t.n})</span></div>
+          <div class="text-[11px] text-gray-400">il modello dice <b>${esc(pred ? pred[0] : '—')}</b>
+            ${pred ? `(${pred[1]}/${t.n})` : ''} · dist mediana ${t.median_distance == null ? '—' : t.median_distance.toFixed(3)}</div>
+          <div class="text-[11px]">verità a terra: ${truth ? `<b class="text-emerald-300">${esc(truthName(truth))}</b>` : '<b class="text-amber-300">da etichettare</b>'}</div>
+          <div class="flex flex-wrap gap-1 pt-0.5">${btns}
+            <button class="truth-btn ${truth && truth.non_mate ? 'ring-2 ring-sky-400' : ''}"
+              onclick="event.stopPropagation(); assignTrack(${t.track_id}, null)"><span class="text-gray-500 mr-1">0</span>Non-mate</button></div>
+        </div>
+      </div>`;
+    }).join('')}`;
+  rows.forEach(({ t, mid }) => drawThumb(document.getElementById(`thumb-T${t.track_id}`), detections[mid]));
+}
+
+// ── Salvataggio della verità a terra ───────────────────────────────────────────
+function toast(msg, kind) {
+  const el = document.getElementById('review-toast');
+  if (!el) { if (kind !== 'ok') alert(msg); return; }
+  const cls = { ok: 'bg-emerald-950/80 border border-emerald-700 text-emerald-200',
+                warn: 'bg-amber-950/80 border border-amber-700 text-amber-200',
+                err: 'bg-rose-950/80 border border-rose-700 text-rose-200' }[kind || 'ok'];
+  el.className = 'rounded-xl px-3 py-2 text-xs font-medium ' + cls;
+  el.textContent = msg;
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.add('hidden'), kind === 'ok' ? 4000 : 8000);
+}
+function truthName(t) {
+  if (!t) return '—';
+  if (t.non_mate) return 'Non-mate';
+  return (gallery.find(g => Number(g.id) === Number(t.true_person_id)) || {}).name || ('#' + t.true_person_id);
+}
+// Tutte le detection della traccia sulla camera corrente (una traccia può essere spezzata in più
+// eventi da un buco: l'identità vera è della persona, quindi vale per tutta la traccia).
+function trackIdxs(tid) {
+  const out = [];
+  detections.forEach((d, i) => { if (d.track_id === tid && String(d.camera_id) === String(curCam)) out.push(i); });
+  return out;
+}
+// Unicità della verità a terra: una persona iscritta non può essere due volti dello stesso frame.
+// Conta solo ciò che è stato etichettato in revisione (la GT dichiarata a monte nelle sessioni
+// "crossing" è stampata su tutti i volti: è il problema della regola di esclusione, non un errore).
+function uniquenessClash(idxs, pid) {
+  if (pid == null) return [];
+  const mine = new Set(idxs);
+  const frames = new Set(idxs.map(i => detections[i].frame_index));
+  const byTrack = {};
+  detections.forEach((d, i) => {
+    if (mine.has(i) || String(d.camera_id) !== String(curCam) || !frames.has(d.frame_index)) return;
+    if (d.truth_source === 'review' && d.truth && Number(d.truth.true_person_id) === Number(pid)) {
+      const k = d.track_id != null ? 'T' + d.track_id : 'volto #' + d.face_id;
+      byTrack[k] = (byTrack[k] || 0) + 1;
+    }
+  });
+  return Object.entries(byTrack);
+}
 function assignTruth(personId) {
-  const seg = currentSegment(); if (!seg || !sessionId) return;
+  const seg = currentSegment();
+  if (!seg || !sessionId) { toast('Nessun evento selezionato: clicca una riga della tabella tracce o della timeline.', 'warn'); return; }
   // Traccia ambigua: l'associazione non è affidabile, assegnarle un'identità fabbricherebbe
   // verità a terra. Si rifiuta invece di inventare.
   if (seg.ambiguous) {
-    alert(`Traccia non etichettabile: ${seg.ambiguousReason}.\n\n`
-        + `Assegnarle un'identità significherebbe inventare la verità a terra. `
-        + `La traccia resta esclusa dal calcolo.`);
+    toast(`T${seg.trackId}: traccia non etichettabile (${seg.ambiguousReason}). Resta esclusa dal calcolo.`, 'warn');
     return;
   }
   if (maxFacesPerFrame() > 1 && !tracksInfo) {
-    alert('Sessione multi-volto senza tracce ricostruite: `face_id` non identifica una persona.\n\n'
-        + 'Ricostruisci prima le tracce, altrimenti l\'etichetta finirebbe su una "traccia" che '
-        + 'mescola persone diverse.');
+    toast('Sessione multi-volto senza tracce ricostruite: face_id non identifica una persona. '
+        + 'Premi "Ricostruisci tracce" prima di etichettare.', 'warn');
     return;
   }
+  const idxs = seg.trackId != null ? trackIdxs(seg.trackId) : seg.idxs;
+  saveTruth(idxs, personId, seg.trackId, () => gotoEvent(1));
+}
+function assignTrack(tid, personId) {
+  if (ambiguousTracks[tid]) { toast(`T${tid}: traccia non etichettabile (${ambiguousTracks[tid]}).`, 'warn'); return; }
+  saveTruth(trackIdxs(tid), personId, tid, null);
+}
+function saveTruth(idxs, personId, tid, after) {
+  if (!idxs.length || !sessionId) return;
   const truth = personId == null ? { non_mate: true } : { true_person_id: Number(personId) };
-  const labels = seg.idxs.map(i => { const d = detections[i]; return { camera_id: d.camera_id, frame_index: d.frame_index, face_id: d.face_id, track_id: d.track_id ?? null, ...truth }; });
+  const who = tid != null ? `T${tid}` : 'evento';
+  const clash = uniquenessClash(idxs, truth.true_person_id);
+  if (clash.length) {
+    toast(`Rifiutato: ${truthName(truth)} è già la verità a terra di ${clash.map(([k, n]) => `${k} (${n} frame in comune)`).join(', ')}. `
+        + `Una persona non può essere due volti dello stesso fotogramma: correggi prima l'altra traccia.`, 'err');
+    return;
+  }
+  const labels = idxs.map(i => { const d = detections[i]; return { camera_id: d.camera_id, frame_index: d.frame_index, face_id: d.face_id, track_id: d.track_id ?? null, ...truth }; });
   // Verità a terra dichiarata a monte (contesto della corsa o mappa posizionale), per detection:
   // se la nuova etichetta la contraddice è una CORREZIONE a posteriori e serve un motivo, che
   // finisce nello stato di revisione e nell'export.
@@ -544,7 +713,7 @@ function assignTruth(personId) {
                         : d.true_person_id != null ? { true_person_id: Number(d.true_person_id) } : null;
   const same = (a, b) => !!a && !!b && (a.non_mate || b.non_mate ? !!a.non_mate && !!b.non_mate
                                                                  : a.true_person_id === b.true_person_id);
-  const contradicts = seg.idxs.some(i => { const dt = declaredOf(detections[i]); return dt && !same(dt, truth); });
+  const contradicts = idxs.some(i => { const dt = declaredOf(detections[i]); return dt && !same(dt, truth); });
   let reason = null;
   if (contradicts) {
     const kind = sessionInv && sessionInv.gt_mode && sessionInv.gt_mode.startsWith('run')
@@ -552,7 +721,7 @@ function assignTruth(personId) {
       : 'soggetti dichiarati a monte non corrispondenti alla scena';
     reason = prompt('Questa etichetta CORREGGE la verità a terra dichiarata a monte.\n'
                   + 'Verrà registrata come correzione a posteriori, con il valore originale.\n\nMotivo:', kind);
-    if (reason == null || !reason.trim()) return;   // niente motivo, niente correzione
+    if (reason == null || !reason.trim()) { toast('Correzione annullata: nessun motivo, nulla salvato.', 'warn'); return; }
   }
   // Dentro una campagna le etichette vanno nello store di revisione (accanto a review_state.json):
   // la copia dell'esperimento non va scritta. Fuori da una campagna resta il labels.jsonl storico
@@ -563,12 +732,19 @@ function assignTruth(personId) {
                body: JSON.stringify({ labels, reason }) })
     .then(r => r.json().then(j => ({ ok: r.ok, j })))
     .then(({ ok, j }) => {
-      if (!ok) { alert(j.error || 'Errore salvataggio.'); return; }
+      if (!ok) {
+        const c = (j.conflicts || []).map(x => `T${(x.track_ids || []).join('/T')} su ${x.n_frames} frame`).join(', ');
+        toast(`NON salvato: ${j.error || 'errore del server'}${c ? ' (' + c + ')' : ''}`, 'err');
+        return;
+      }
       // Il pannello mostra l'etichetta solo dopo che il server l'ha salvata davvero.
-      seg.idxs.forEach(i => detections[i].truth = truth);
-      renderEventBar(); renderTimeline(); gotoEvent(1);
+      idxs.forEach(i => { detections[i].truth = truth; detections[i].truth_source = 'review'; });
+      toast(`✓ ${who} → ${truthName(truth)} · ${j.saved} detection salvate`
+          + (j.corrections ? ` (${j.corrections} correzioni a posteriori)` : ''), 'ok');
+      renderEventBar(); renderTimeline(); renderTrackTable(); renderTrackBadge();
+      if (after) after();
     })
-    .catch(() => alert('Errore salvataggio.'));
+    .catch(() => toast('NON salvato: il server non risponde.', 'err'));
 }
 
 // ── Timeline ───────────────────────────────────────────────────────────────────
@@ -586,8 +762,8 @@ function renderTimeline() {
     const who = s.trackId != null
       ? `<span class="text-[10px] ${s.ambiguous ? 'text-amber-500' : 'text-emerald-500'}" title="${esc(s.ambiguousReason || 'traccia ricostruita')}">T${s.trackId}${s.ambiguous ? ' ⚠' : ''}</span>`
       : `<span class="text-[10px] text-gray-600">volto #${s.faceId}</span>`;
-    return `<tr data-first="${s.first}" data-face="${s.faceId}" onclick="setFrame(${s.first})"
-        class="border-t border-gray-800/50 cursor-pointer ${s.ambiguous ? 'opacity-60' : ''} ${cur && cur.first === s.first && cur.faceId === s.faceId ? 'cur' : ''}">
+    return `<tr data-first="${s.first}" data-face="${s.faceId}" onclick="selectSegment(${segments.indexOf(s)})"
+        class="border-t border-gray-800/50 cursor-pointer ${s.ambiguous ? 'opacity-60' : ''} ${cur === s ? 'cur' : ''}">
       <td class="py-1.5 px-2">${vtime(s.first)}<span class="text-gray-600">–${vtime(s.last)}</span><br><span class="text-[10px] text-gray-600">f ${s.first}–${s.last}</span> ${who}</td>
       <td class="py-1.5 px-2">${esc(s.pred)}</td>
       <td class="py-1.5 px-2 text-right">${s.nFrames}</td>
@@ -600,8 +776,18 @@ function renderTimeline() {
   document.getElementById('progress').textContent = `${labelled}/${segments.length} eventi con verità`;
 }
 
+// Un menu a tendina che resta col focus si "mangiava" i tasti 0-9 senza dirlo (e cambiava
+// l'opzione scelta): ora rilascia il focus dopo ogni scelta, e un numero premuto su un menu va
+// comunque all'etichettatura.
+document.addEventListener('change', e => {
+  if (e.target.tagName === 'SELECT' && e.target.closest('#gt-review-section')) e.target.blur();
+});
 document.addEventListener('keydown', e => {
-  if (/input|select|textarea/i.test(e.target.tagName)) return;
+  if (/input|textarea/i.test(e.target.tagName)) return;
+  if (/select/i.test(e.target.tagName)) {
+    if (!/^[0-9]$/.test(e.key) || !e.target.closest('#gt-review-section')) return;
+    e.preventDefault(); e.target.blur();
+  }
   if (e.key === 'ArrowRight') { e.preventDefault(); stopPlay(); setFrame(curIndex + 1); return; }
   if (e.key === 'ArrowLeft')  { e.preventDefault(); stopPlay(); setFrame(curIndex - 1); return; }
   if (e.key === ' ') { e.preventDefault(); playPause(); return; }
@@ -618,7 +804,12 @@ document.addEventListener('keydown', e => {
     if (typeof stepReviewSession === 'function') { e.preventDefault(); stepReviewSession(-1); } return;
   }
   if (e.key === '0') { e.preventDefault(); assignTruth(null); return; }
-  if (/[1-9]/.test(e.key)) { const g = gallery[Number(e.key) - 1]; if (g) { e.preventDefault(); assignTruth(g.id); } }
+  if (/^[1-9]$/.test(e.key)) {
+    e.preventDefault();
+    const g = gallery[Number(e.key) - 1];
+    if (g) assignTruth(g.id);
+    else toast(`Nessun iscritto sul tasto ${e.key}: la galleria ne ha ${gallery.length}.`, 'warn');
+  }
 });
 
 // ── Metrics ─────────────────────────────────────────────────────────────────
