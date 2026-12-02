@@ -387,13 +387,16 @@
           </div>
           <div id="player-block" class="space-y-2">
             <!-- Player H.264 (transcodifica on-demand: il registrato è mp4v, non riproducibile) -->
-            <div id="video-wrap" class="rounded-xl bg-black overflow-hidden border border-gray-800 hidden">
+            <div id="video-wrap" class="relative rounded-xl bg-black overflow-hidden border border-gray-800 hidden">
               <video id="review-video" class="w-full block" preload="metadata" playsinline></video>
+              <!-- Numero T# sulle tracce valide + riquadro sulla traccia selezionata (solo a schermo) -->
+              <canvas id="overlay-video" class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
             </div>
             <div id="video-status" class="hidden rounded-xl bg-gray-950 border border-amber-900/50 p-2 text-[11px] text-amber-300"></div>
             <!-- Fallback: frame JPEG decodificati lato server (usato se la transcodifica non è disponibile) -->
-            <div id="frame-wrap" class="rounded-xl bg-black overflow-hidden border border-gray-800">
+            <div id="frame-wrap" class="relative rounded-xl bg-black overflow-hidden border border-gray-800">
               <img id="frame-img" class="w-full block" alt="frame" />
+              <canvas id="overlay-frame" class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
             </div>
             <div class="flex flex-wrap items-center gap-2 text-sm">
               <button onclick="playPause()" id="play-btn" class="ctrl font-semibold w-24">▶ Play</button>
@@ -448,9 +451,18 @@
             <span class="text-gray-500">Timeline eventi:</span>
             <select id="filter-status" onchange="renderTimeline()" class="bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 focus:outline-none">
               <option value="all">tutti</option>
+              <option value="todo">tracce da etichettare</option>
+              <option value="selected">solo la traccia selezionata</option>
               <option value="unlabelled">senza verità</option>
               <option value="labelled">con verità</option>
             </select>
+            <!-- Ricerca per numero di traccia: "3" o "T3" + Invio -->
+            <label class="flex items-center gap-1 text-gray-500">traccia
+              <input id="track-search" type="text" inputmode="numeric" placeholder="T#"
+                     class="w-14 bg-gray-800 border border-gray-700 rounded-lg px-2 py-1 text-gray-200 focus:outline-none"
+                     onkeydown="if (event.key === 'Enter') { event.preventDefault(); findTrack(this.value); }" />
+              <button class="ctrl text-[11px]" onclick="findTrack(document.getElementById('track-search').value)">vai</button>
+            </label>
             <span id="progress" class="ml-auto tabular-nums text-gray-400"></span>
           </div>
           <div class="bg-gray-900 rounded-2xl overflow-auto max-h-[56vh]">

@@ -390,6 +390,84 @@ function renderFrameInfo() {
       : ` · <span class="text-amber-400">⚠ letto ${shown}</span>`;
   }
   el.innerHTML = `frame ${curIndex} / ${maxIndex} · ${vtime(curIndex)}${tail}`;
+  drawTrackOverlay();
+}
+
+// ── Numeri delle tracce sul video ───────────────────────────────────────────────
+// Ogni traccia valida presente nel fotogramma mostrato porta il suo T#, così il numero della
+// tabella si ritrova sulla faccia; la traccia selezionata ha in più un riquadro evidenziato.
+// Disegnato solo a schermo, su un canvas sopra il video: non tocca il video né i dati.
+function drawTrackOverlay() {
+  const vid = useVideo && videoEl;
+  const cv = document.getElementById(vid ? 'overlay-video' : 'overlay-frame');
+  const other = document.getElementById(vid ? 'overlay-frame' : 'overlay-video');
+  if (other) other.getContext('2d').clearRect(0, 0, other.width, other.height);
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  const cw = cv.clientWidth, ch = cv.clientHeight;
+  if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)) {
+    cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cw, ch);
+  if (!tracksInfo || !cw || !ch) return;
+  const src = vid ? videoEl : document.getElementById('frame-img');
+  const sw = vid ? videoEl.videoWidth : (src && src.naturalWidth), sh = vid ? videoEl.videoHeight : (src && src.naturalHeight);
+  if (!sw || !sh) return;
+  // object-fit: contain → scala unica e bande nere centrate
+  const sc = Math.min(cw / sw, ch / sh), ox = (cw - sw * sc) / 2, oy = (ch - sh * sc) / 2;
+  const shown = displayedFrame();
+  const f = shown !== null ? shown : curIndex;
+  const sel = selectedSeg && selectedSeg.trackId != null ? selectedSeg.trackId : null;
+  ctx.font = '600 12px ui-sans-serif, system-ui, sans-serif';
+  ctx.textBaseline = 'bottom';
+  detectionsAtFrame(f).forEach(d => {
+    if (d.track_id == null || ambiguousTracks[d.track_id] || !d.bbox) return;
+    const [top, right, bottom, left] = d.bbox;          // (top, right, bottom, left)
+    const x = ox + left * sc, y = oy + top * sc, w = (right - left) * sc, h = (bottom - top) * sc;
+    const isSel = d.track_id === sel;
+    if (isSel) {
+      ctx.save(); ctx.strokeStyle = '#22d3ee'; ctx.lineWidth = 3; ctx.setLineDash([6, 4]);
+      ctx.strokeRect(x - 5, y - 5, w + 10, h + 10); ctx.restore();
+    }
+    const name = d.truth_source === 'review' && d.truth ? ' = ' + truthName(d.truth) : '';
+    const label = `T${d.track_id}${name}`;
+    const tw = ctx.measureText(label).width + 8;
+    const ty = Math.max(16, y - (isSel ? 8 : 3));
+    ctx.fillStyle = isSel ? '#22d3ee' : 'rgba(17,24,39,0.85)';
+    ctx.fillRect(x, ty - 16, tw, 16);
+    ctx.fillStyle = isSel ? '#082f49' : '#e5e7eb';
+    ctx.fillText(label, x + 4, ty - 2);
+  });
+}
+window.addEventListener('resize', () => drawTrackOverlay());
+// Nel ripiego a fotogrammi JPEG il riquadro va ridisegnato quando l'immagine nuova è arrivata.
+(function () { const im = document.getElementById('frame-img'); if (im) im.addEventListener('load', () => drawTrackOverlay()); })();
+
+// Ricerca per numero: "3", "T3", "t 3" → seleziona la traccia, la evidenzia sul video e la porta
+// in vista nella tabella e nella timeline.
+function findTrack(q) {
+  const box = document.getElementById('track-search');
+  const m = String(q || '').match(/\d+/);
+  if (!m) { toast('Scrivi il numero della traccia, per esempio 3 o T3.', 'warn'); return; }
+  const tid = Number(m[0]);
+  if (!tracksInfo) { toast('Questa sessione non ha tracce ricostruite: premi "Ricostruisci tracce".', 'warn'); return; }
+  const k = segments.findIndex(sg => sg.trackId === tid);
+  if (k < 0) {
+    const any = tracksInfo.tracks.find(t => t.track_id === tid);
+    toast(any ? `T${tid} è sulla camera ${any.camera_id}: cambiala dal menu Camera.`
+              : `T${tid} non esiste: le tracce di questa sessione vanno da T1 a T${tracksInfo.n_tracks}.`, 'warn');
+    return;
+  }
+  selectSegment(k);
+  if (box) { box.value = ''; box.blur(); }   // libera i tasti 1-9 / 0 per l'etichettatura
+  if (ambiguousTracks[tid]) toast(`T${tid} è ambigua (${ambiguousTracks[tid]}): visibile, ma non etichettabile.`, 'warn');
+  else toast(`T${tid} selezionata: riquadro azzurro sul video. Premi 1-${gallery.length} o 0 per assegnarla.`, 'ok');
+  const row = document.getElementById(`trow-T${tid}`);
+  if (row) row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  const tr = document.querySelector(`#rows tr[data-track="${tid}"]`);
+  if (tr) tr.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
 // ── Blocco FRAME CORRENTE ────────────────────────────────────────────────────
@@ -615,7 +693,7 @@ function renderTrackTable() {
       const btns = gallery.map((g, j) =>
         `<button class="truth-btn ${truth && Number(truth.true_person_id) === Number(g.id) ? 'ring-2 ring-emerald-400' : ''}"
            onclick="event.stopPropagation(); assignTrack(${t.track_id}, ${Number(g.id)})">${j < 9 ? `<span class="text-gray-500 mr-1">${j + 1}</span>` : ''}${esc(g.name)}</button>`).join('');
-      return `<div onclick="selectSegment(${k})" class="flex items-center gap-2 rounded-xl p-1.5 cursor-pointer
+      return `<div id="trow-T${t.track_id}" onclick="selectSegment(${k})" class="flex items-center gap-2 rounded-xl p-1.5 cursor-pointer
                   ${sel === t.track_id ? 'bg-emerald-950/40 ring-1 ring-emerald-700' : 'hover:bg-gray-800/60'}">
         <canvas id="thumb-T${t.track_id}" width="64" height="84" class="rounded-lg bg-black shrink-0"></canvas>
         <div class="min-w-0 flex-1 space-y-0.5">
@@ -689,11 +767,18 @@ function assignTruth(personId) {
     return;
   }
   const idxs = seg.trackId != null ? trackIdxs(seg.trackId) : seg.idxs;
-  saveTruth(idxs, personId, seg.trackId, () => gotoEvent(1));
+  saveTruth(idxs, personId, seg.trackId, seg.trackId != null ? nextTodoTrack : () => gotoEvent(1));
 }
 function assignTrack(tid, personId) {
   if (ambiguousTracks[tid]) { toast(`T${tid}: traccia non etichettabile (${ambiguousTracks[tid]}).`, 'warn'); return; }
-  saveTruth(trackIdxs(tid), personId, tid, null);
+  saveTruth(trackIdxs(tid), personId, tid, nextTodoTrack);
+}
+// Dopo un'etichetta si passa alla prossima traccia valida ancora senza verità a terra.
+function nextTodoTrack() {
+  const todo = soundTrackTruths().find(x => !x.truth);
+  if (!todo) { toast(`✓ Tutte le ${soundTrackTruths().length} tracce valide di questa sessione sono etichettate.`, 'ok'); return; }
+  const k = segments.findIndex(sg => sg.trackId === todo.t.track_id);
+  if (k >= 0) selectSegment(k);
 }
 function saveTruth(idxs, personId, tid, after) {
   if (!idxs.length || !sessionId) return;
@@ -741,7 +826,7 @@ function saveTruth(idxs, personId, tid, after) {
       idxs.forEach(i => { detections[i].truth = truth; detections[i].truth_source = 'review'; });
       toast(`✓ ${who} → ${truthName(truth)} · ${j.saved} detection salvate`
           + (j.corrections ? ` (${j.corrections} correzioni a posteriori)` : ''), 'ok');
-      renderEventBar(); renderTimeline(); renderTrackTable(); renderTrackBadge();
+      renderEventBar(); renderTimeline(); renderTrackTable(); renderTrackBadge(); drawTrackOverlay();
       if (after) after();
     })
     .catch(() => toast('NON salvato: il server non risponde.', 'err'));
@@ -751,7 +836,16 @@ function saveTruth(idxs, personId, tid, after) {
 function renderTimeline() {
   const fst = document.getElementById('filter-status').value;
   const tbody = document.getElementById('rows');
-  const shown = segments.filter(s => { const labelled = !!segTruth(s); return fst === 'all' || (fst === 'labelled' ? labelled : !labelled); });
+  // Tracce sane ancora senza verità a terra di revisione: sono quelle da cercare e sistemare.
+  const todoTracks = new Set(soundTrackTruths().filter(x => !x.truth).map(x => x.t.track_id));
+  const selT = selectedSeg && selectedSeg.trackId != null ? selectedSeg.trackId : null;
+  const shown = segments.filter(s => {
+    const labelled = !!segTruth(s);
+    if (fst === 'all') return true;
+    if (fst === 'todo') return s.trackId != null && todoTracks.has(s.trackId);
+    if (fst === 'selected') return s === selectedSeg || (selT != null && s.trackId === selT);
+    return fst === 'labelled' ? labelled : !labelled;
+  });
   if (!segments.length) tbody.innerHTML = '<tr><td colspan="6" class="py-3 px-2 text-gray-600">Nessun evento.</td></tr>';
   else if (!shown.length) tbody.innerHTML = '<tr><td colspan="6" class="py-3 px-2 text-gray-600">Nessun evento per il filtro.</td></tr>';
   else tbody.innerHTML = shown.map(s => {
@@ -761,9 +855,10 @@ function renderTimeline() {
       : esc((gallery.find(g => g.id === t.true_person_id) || {}).name || ('#' + t.true_person_id));
     const who = s.trackId != null
       ? `<span class="text-[10px] ${s.ambiguous ? 'text-amber-500' : 'text-emerald-500'}" title="${esc(s.ambiguousReason || 'traccia ricostruita')}">T${s.trackId}${s.ambiguous ? ' ⚠' : ''}</span>`
+        + (todoTracks.has(s.trackId) ? ' <b class="text-[10px] text-amber-300">da etichettare</b>' : '')
       : `<span class="text-[10px] text-gray-600">volto #${s.faceId}</span>`;
-    return `<tr data-first="${s.first}" data-face="${s.faceId}" onclick="selectSegment(${segments.indexOf(s)})"
-        class="border-t border-gray-800/50 cursor-pointer ${s.ambiguous ? 'opacity-60' : ''} ${cur === s ? 'cur' : ''}">
+    return `<tr data-first="${s.first}" data-face="${s.faceId}" data-track="${s.trackId ?? ''}" onclick="selectSegment(${segments.indexOf(s)})"
+        class="border-t border-gray-800/50 cursor-pointer ${s.ambiguous ? 'opacity-60' : ''} ${cur === s ? 'cur' : ''} ${selT != null && s.trackId === selT && cur !== s ? 'bg-emerald-950/30' : ''}">
       <td class="py-1.5 px-2">${vtime(s.first)}<span class="text-gray-600">–${vtime(s.last)}</span><br><span class="text-[10px] text-gray-600">f ${s.first}–${s.last}</span> ${who}</td>
       <td class="py-1.5 px-2">${esc(s.pred)}</td>
       <td class="py-1.5 px-2 text-right">${s.nFrames}</td>
